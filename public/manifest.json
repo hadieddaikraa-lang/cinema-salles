@@ -1,0 +1,11 @@
+{
+  "name": "Cinéma",
+  "short_name": "Cinéma",
+  "description": "Salles de visionnage vidéo synchronisé à deux.",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#ffffff",
+  "theme_color": "#ffffff",
+  "icons": []
+}

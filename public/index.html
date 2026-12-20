@@ -1,0 +1,399 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#ffffff" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="Cinéma" />
+  <title>Cinéma</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- =================================================================== -->
+  <!-- LOBBY / LISTE DES SALLES                                            -->
+  <!-- =================================================================== -->
+  <main id="lobbyView" class="lobby-view">
+    <div class="lobby-container">
+      <header class="lobby-header">
+        <h1>Cinéma</h1>
+        <div id="roomCounter" class="room-counter">0 / 10 salles</div>
+      </header>
+
+      <section class="panel name-bar">
+        <label for="nameInput" class="inline-label">Prénom</label>
+        <input
+          id="nameInput"
+          type="text"
+          maxlength="24"
+          placeholder="Votre prénom"
+          autocomplete="nickname"
+        />
+      </section>
+
+      <div id="lobbyError" class="notice notice-error hidden" role="alert"></div>
+
+      <!-- SALLE SPECIALE (CODE 69, MOT DE PASSE REQUIS, TITRE EN ROUGE) -->
+      <section id="specialRoomCard" class="panel special-room-card">
+        <div class="room-row-head">
+          <div>
+            <h2 id="specialRoomTitle" class="special-title">Le cinéma de Hadi et Ayat</h2>
+            <p class="room-meta">
+              Code : <span class="mono">69</span> &nbsp;|&nbsp; Mot de passe requis &nbsp;|&nbsp; <span id="specialOccupancy">0/2</span>
+            </p>
+          </div>
+          <span id="specialActiveMovie" class="active-movie-tag hidden"></span>
+        </div>
+
+        <form id="specialJoinForm" class="special-join-form" autocomplete="off">
+          <input
+            id="specialPasswordInput"
+            type="password"
+            placeholder="Mot de passe"
+            required
+            autocomplete="off"
+          />
+          <button id="specialJoinBtn" type="submit" class="btn btn-red">Entrer</button>
+        </form>
+      </section>
+
+      <!-- REJOINDRE PAR CODE -->
+      <section class="panel">
+        <h3 class="section-title">Rejoindre par code</h3>
+        <form id="joinByCodeForm" class="join-code-form" autocomplete="off">
+          <input
+            id="joinCodeInput"
+            type="text"
+            maxlength="16"
+            placeholder="Code de la salle"
+            required
+          />
+          <input
+            id="joinPasswordInput"
+            type="password"
+            placeholder="Mot de passe"
+            class="hidden"
+            autocomplete="off"
+          />
+          <button id="joinByCodeBtn" type="submit" class="btn btn-dark">Entrer</button>
+        </form>
+      </section>
+
+      <!-- AUTRES SALLES OUVERTES (SANS MOT DE PASSE) -->
+      <section class="panel">
+        <h3 class="section-title">Autres salles ouvertes (sans mot de passe)</h3>
+        <div id="otherRoomsList" class="rooms-list">
+          <p class="muted-text">Aucune autre salle ouverte pour le moment.</p>
+        </div>
+      </section>
+
+      <!-- OUVRIR UNE NOUVELLE SALLE (SANS MOT DE PASSE, MAX 10 SALLES) -->
+      <section class="panel">
+        <h3 class="section-title">Ouvrir une nouvelle salle</h3>
+        <form id="createRoomForm" class="create-room-form" autocomplete="off">
+          <div class="field">
+            <label for="newRoomNameInput">Nom de la salle</label>
+            <input
+              id="newRoomNameInput"
+              type="text"
+              maxlength="40"
+              placeholder="Ex : Soirée film"
+              required
+            />
+          </div>
+          <div class="field">
+            <label for="newRoomCodeInput">Code (optionnel)</label>
+            <input
+              id="newRoomCodeInput"
+              type="text"
+              maxlength="16"
+              placeholder="Ex : 12 ou film"
+            />
+          </div>
+          <button id="createRoomBtn" type="submit" class="btn btn-dark">Ouvrir la salle</button>
+        </form>
+        <p id="createRoomHint" class="helper-note">Sans mot de passe. Jusqu'à 10 salles simultanées, 2 personnes maximum par salle.</p>
+        <div id="createRoomError" class="notice notice-error hidden" role="alert"></div>
+      </section>
+    </div>
+  </main>
+
+  <!-- =================================================================== -->
+  <!-- SALLE DE LECTURE VIDEO                                              -->
+  <!-- =================================================================== -->
+  <div id="workspaceView" class="workspace hidden">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="backToLobbyBtn" type="button" class="btn btn-outline btn-sm">Salles</button>
+        <div class="topbar-room-wrap">
+          <span id="roomTitleHeader" class="topbar-room-name">Salle</span>
+          <span id="roomCodeHeader" class="room-code-badge mono">00</span>
+        </div>
+        <div id="currentMovieTitle" class="topbar-movie">Aucune vidéo chargée</div>
+      </div>
+
+      <div class="topbar-center">
+        <div id="presenceList" class="presence-list" aria-label="Personnes connectées"></div>
+      </div>
+
+      <div class="topbar-right">
+        <button id="openMediaBtn" type="button" class="btn btn-dark btn-sm">Vidéos</button>
+        <button id="toggleChatBtn" type="button" class="btn btn-outline btn-sm">
+          Chat <span id="chatUnreadBadge" class="unread-count hidden">0</span>
+        </button>
+        <button id="logoutBtn" type="button" class="btn btn-outline btn-sm">Quitter</button>
+      </div>
+    </header>
+
+    <div class="main-layout">
+      <section class="stage-section">
+        <div id="playerContainer" class="player-container" tabindex="0">
+          <video
+            id="videoPlayer"
+            playsinline
+            webkit-playsinline
+            preload="metadata"
+            crossorigin="use-credentials"
+          ></video>
+
+          <!-- Zones double-tap tactile -->
+          <div class="tap-zone tap-zone-left" id="tapZoneLeft" aria-hidden="true">
+            <span class="ripple-label">-10s</span>
+          </div>
+          <div class="tap-zone tap-zone-right" id="tapZoneRight" aria-hidden="true">
+            <span class="ripple-label">+10s</span>
+          </div>
+
+          <!-- Etat vide -->
+          <div id="emptyState" class="overlay-empty">
+            <p class="empty-title">Aucune vidéo chargée</p>
+            <p class="empty-sub">Ajoutez un fichier MP4, un lien Google Drive ou un dossier Drive contenant plusieurs MP4.</p>
+            <button id="emptyAddBtn" type="button" class="btn btn-dark">Choisir ou envoyer un MP4</button>
+          </div>
+
+          <!-- Deblocage lecture autoplay iOS/Safari -->
+          <button id="unlockOverlay" type="button" class="overlay-unlock hidden">
+            <span id="unlockText">Appuyer pour lancer et synchroniser</span>
+          </button>
+
+          <!-- Indicateur de chargement -->
+          <div id="bufferingOverlay" class="buffering-overlay hidden">
+            <span>Chargement…</span>
+          </div>
+
+          <!-- Notification synchro -->
+          <div id="syncToast" class="sync-toast hidden" role="status"></div>
+
+          <!-- Barre de controles plat -->
+          <div id="controlsBar" class="controls-bar">
+            <div class="scrubber-wrap" id="scrubberWrap">
+              <div class="scrubber-track">
+                <div id="bufferedBar" class="scrubber-buffered"></div>
+                <div id="playedBar" class="scrubber-played"></div>
+              </div>
+              <input
+                id="seekSlider"
+                class="seek-slider"
+                type="range"
+                min="0"
+                max="1000"
+                value="0"
+                step="1"
+                aria-label="Position"
+              />
+              <div id="seekTooltip" class="seek-tooltip hidden">00:00</div>
+            </div>
+
+            <div class="controls-row">
+              <div class="controls-group">
+                <button id="playPauseBtn" type="button" class="ctrl-btn ctrl-primary" aria-label="Lecture ou pause">Lecture</button>
+                <button id="back10Btn" type="button" class="ctrl-btn" aria-label="Reculer 10 secondes">-10s</button>
+                <button id="fwd10Btn" type="button" class="ctrl-btn" aria-label="Avancer 10 secondes">+10s</button>
+                <button id="muteBtn" type="button" class="ctrl-btn" aria-label="Son">Son</button>
+                <input id="volumeSlider" class="volume-slider" type="range" min="0" max="1" step="0.05" value="1" aria-label="Volume" />
+                <span id="timeDisplay" class="time-display mono">00:00 / 00:00</span>
+              </div>
+
+              <div class="controls-group">
+                <select id="speedSelect" class="ctrl-select" aria-label="Vitesse">
+                  <option value="0.75">0.75x</option>
+                  <option value="1" selected>1x</option>
+                  <option value="1.25">1.25x</option>
+                  <option value="1.5">1.5x</option>
+                  <option value="2">2x</option>
+                </select>
+                <button id="ccBtn" type="button" class="ctrl-btn hidden" aria-label="Sous-titres">CC</button>
+                <button id="bufferSyncBtn" type="button" class="ctrl-btn active" title="Mettre en pause si l'un des deux charge">Auto-pause</button>
+                <button id="resyncBtn" type="button" class="ctrl-btn">
+                  <span id="syncDot" class="sync-square"></span>
+                  <span id="syncLabel">Synchro</span>
+                </button>
+                <button id="fullscreenBtn" type="button" class="ctrl-btn" aria-label="Plein écran">Plein écran</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Chat -->
+      <aside id="chatDrawer" class="chat-drawer open" aria-label="Chat">
+        <div class="chat-header">
+          <span>Chat</span>
+          <button id="closeChatBtn" type="button" class="btn btn-outline btn-xs" aria-label="Fermer le chat">Fermer</button>
+        </div>
+        <div id="chatMessages" class="chat-messages" aria-live="polite"></div>
+        <form id="chatForm" class="chat-form" autocomplete="off">
+          <input id="chatInput" type="text" maxlength="500" placeholder="Message…" />
+          <button type="submit" class="btn btn-dark btn-sm">Envoyer</button>
+        </form>
+      </aside>
+    </div>
+  </div>
+
+  <!-- =================================================================== -->
+  <!-- FENETRE VIDEOS / GOOGLE DRIVE / UPLOAD                              -->
+  <!-- =================================================================== -->
+  <div id="mediaModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="mediaModalTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="mediaModalTitle">Vidéos de la salle</h2>
+        <button id="closeMediaModalBtn" type="button" class="btn btn-outline btn-xs">Fermer</button>
+      </div>
+
+      <div class="tabs" role="tablist">
+        <button type="button" class="tab active" data-tab="drive" role="tab" aria-selected="true">Google Drive</button>
+        <button type="button" class="tab" data-tab="upload" role="tab" aria-selected="false">Upload MP4</button>
+        <button type="button" class="tab" data-tab="library" role="tab" aria-selected="false">Lien direct & Playlist</button>
+      </div>
+
+      <!-- TAB 1: GOOGLE DRIVE (FICHIER, PLUSIEURS LIENS, OU DOSSIER COMPLET) -->
+      <div id="tab-drive" class="tab-panel active">
+        <form id="driveForm" class="stack-form">
+          <div class="field">
+            <label for="driveUrlInput">Lien Google Drive (fichier MP4, dossier avec plusieurs MP4, ou plusieurs liens)</label>
+            <textarea
+              id="driveUrlInput"
+              rows="3"
+              placeholder="Collez un lien de dossier Drive (ex : https://drive.google.com/drive/folders/...) ou un ou plusieurs liens de fichiers MP4"
+              required
+            ></textarea>
+          </div>
+          <div class="field">
+            <label for="driveTitleInput">Titre (optionnel)</label>
+            <input id="driveTitleInput" type="text" maxlength="120" placeholder="Nom personnalisé" />
+          </div>
+          <div id="driveFeedback" class="notice hidden"></div>
+          <button id="driveSubmitBtn" type="submit" class="btn btn-dark">Charger</button>
+        </form>
+
+        <p class="helper-note" style="margin-top: 10px;">
+          Sur Google Drive : clic droit sur le fichier ou le dossier &gt; Partager &gt; Tous les utilisateurs disposant du lien (Lecteur).
+        </p>
+
+        <!-- Dossiers Drive enregistrés dans cette salle -->
+        <div id="savedFoldersSection" class="folder-section hidden">
+          <div class="divider"></div>
+          <h3 class="section-title">Dossiers Google Drive enregistrés</h3>
+          <div id="savedFoldersTabs" class="folder-tabs"></div>
+        </div>
+
+        <!-- Fichiers du dossier Drive sélectionné -->
+        <div id="folderBrowser" class="folder-browser hidden">
+          <div class="folder-browser-head">
+            <div>
+              <strong id="folderBrowserTitle">Dossier</strong>
+              <span id="folderBrowserCount" class="muted-text"></span>
+            </div>
+            <div class="folder-browser-actions">
+              <label class="checkbox-inline">
+                <input id="filterVideoOnly" type="checkbox" checked />
+                MP4 / vidéos uniquement
+              </label>
+              <button id="addAllFolderBtn" type="button" class="btn btn-outline btn-xs">Tout ajouter à la salle</button>
+              <button id="removeFolderBtn" type="button" class="btn btn-danger-outline btn-xs">Retirer</button>
+            </div>
+          </div>
+          <div id="folderFilesList" class="folder-files-list"></div>
+        </div>
+      </div>
+
+      <!-- TAB 2: UPLOAD MP4 (UN OU PLUSIEURS FICHIERS) -->
+      <div id="tab-upload" class="tab-panel">
+        <div id="dropZone" class="drop-zone">
+          <p class="drop-title">Glissez un ou plusieurs fichiers vidéo ici</p>
+          <p class="muted-text">MP4, M4V, MOV, WEBM, MKV (jusqu'à 20 Go par fichier)</p>
+          <input id="fileInput" type="file" accept=".mp4,.m4v,.mov,.webm,.mkv,video/*" multiple class="hidden" />
+          <button id="pickFileBtn" type="button" class="btn btn-dark" style="margin-top: 10px;">Choisir des fichiers</button>
+        </div>
+
+        <div class="field" style="margin-top: 12px;">
+          <label for="uploadTitleInput">Titre (optionnel, si un seul fichier)</label>
+          <input id="uploadTitleInput" type="text" maxlength="120" placeholder="Laisser vide pour garder le nom du fichier" />
+        </div>
+
+        <div id="uploadProgressWrap" class="upload-progress hidden">
+          <div class="upload-meta">
+            <span id="uploadFileName">Envoi…</span>
+            <span id="uploadPercent" class="mono">0%</span>
+          </div>
+          <div class="progress-bar">
+            <div id="uploadProgressBar" class="progress-fill"></div>
+          </div>
+          <div class="upload-stats mono">
+            <span id="uploadBytes">0 / 0</span>
+            <span id="uploadSpeed">0 Mo/s</span>
+            <span id="uploadEta">ETA --:--</span>
+            <button id="cancelUploadBtn" type="button" class="btn btn-danger-outline btn-xs">Annuler</button>
+          </div>
+        </div>
+
+        <div id="uploadFeedback" class="notice hidden"></div>
+      </div>
+
+      <!-- TAB 3: LIEN DIRECT & PLAYLIST DE LA SALLE -->
+      <div id="tab-library" class="tab-panel">
+        <form id="directUrlForm" class="stack-form">
+          <div class="field">
+            <label for="directUrlInput">Lien vidéo direct (.mp4, Dropbox, Cloudflare R2, etc.)</label>
+            <input id="directUrlInput" type="url" placeholder="https://exemple.com/film.mp4" required />
+          </div>
+          <div class="row-2">
+            <div class="field">
+              <label for="directTitleInput">Titre (optionnel)</label>
+              <input id="directTitleInput" type="text" maxlength="120" placeholder="Nom du film" />
+            </div>
+            <label class="checkbox-inline" style="min-height: 40px;">
+              <input id="directProxyCheck" type="checkbox" />
+              Proxy serveur (CORS)
+            </label>
+          </div>
+          <div id="directFeedback" class="notice hidden"></div>
+          <button type="submit" class="btn btn-dark">Ajouter le lien</button>
+        </form>
+
+        <div class="divider"></div>
+
+        <div class="storage-summary">
+          <div class="storage-labels">
+            <span>Playlist de cette salle</span>
+            <span id="storageText" class="mono">0 Mo utilisés</span>
+          </div>
+          <div class="progress-bar">
+            <div id="storageBar" class="progress-fill"></div>
+          </div>
+        </div>
+
+        <div id="libraryList" class="library-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Input caché sous-titres -->
+  <input id="subtitleFileInput" type="file" accept=".srt,.vtt" class="hidden" />
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>
