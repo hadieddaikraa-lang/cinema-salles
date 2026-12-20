@@ -719,8 +719,9 @@ export function createCineDuoApp(options = {}) {
       buffering: u.buffering,
       latencyMs: u.latencyMs,
       readyMediaId: u.readyMediaId || null,
-      bufferedSec: Number(u.bufferedSec) || 0,
-      targetSec: Number(u.targetSec) || 60,
+      preloadPct: Number(u.preloadPct) || 0,
+      loadedBytes: Number(u.loadedBytes) || 0,
+      totalBytes: Number(u.totalBytes) || 0,
       isReady: Boolean(u.isReady),
     }));
   }
@@ -1024,8 +1025,9 @@ export function createCineDuoApp(options = {}) {
     const item = room.library.find((m) => m.id === mediaId) || null;
     for (const u of room.users.values()) {
       u.readyMediaId = null;
-      u.bufferedSec = 0;
-      u.targetSec = 60;
+      u.preloadPct = 0;
+      u.loadedBytes = 0;
+      u.totalBytes = 0;
       u.isReady = false;
     }
 
@@ -1052,7 +1054,7 @@ export function createCineDuoApp(options = {}) {
     broadcastLobbyUpdate();
 
     if (item && actorName) {
-      addSystemMessage(room, `${actorName} a lancé « ${item.title} ». Préchargement de la première minute pour tout le monde…`);
+      addSystemMessage(room, `${actorName} a lancé « ${item.title} ». Chargement du film pour tout le monde avant démarrage…`);
     }
   }
 
@@ -1860,6 +1862,7 @@ export function createCineDuoApp(options = {}) {
       res.status(upstream.status);
       res.setHeader('Content-Type', contentType);
       res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Cache-Control', 'private, max-age=3600');
 
       const contentLength = upstream.headers.get('content-length');
       if (contentLength) res.setHeader('Content-Length', contentLength);
@@ -1963,6 +1966,7 @@ export function createCineDuoApp(options = {}) {
       res.status(upstream.status);
       res.setHeader('Content-Type', rawType.includes('octet-stream') ? 'video/mp4' : rawType);
       res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Cache-Control', 'private, max-age=3600');
 
       const cl = upstream.headers.get('content-length');
       if (cl) res.setHeader('Content-Length', cl);
@@ -2003,6 +2007,7 @@ export function createCineDuoApp(options = {}) {
     const contentType = item.mimeType || getMimeByExtension(path.extname(filePath));
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Content-Type', contentType);
+    res.setHeader('Cache-Control', 'private, max-age=3600');
 
     const rangeHeader = req.headers.range;
     if (rangeHeader) {
@@ -2116,8 +2121,9 @@ export function createCineDuoApp(options = {}) {
         buffering: false,
         latencyMs: 0,
         readyMediaId: null,
-        bufferedSec: 0,
-        targetSec: 60,
+        preloadPct: 0,
+        loadedBytes: 0,
+        totalBytes: 0,
         isReady: false,
       });
     }
@@ -2220,12 +2226,19 @@ export function createCineDuoApp(options = {}) {
       const mediaId = String(data.mediaId || '');
       if (!mediaId || mediaId !== room.playbackState.mediaId) return;
 
-      const targetSec = Math.max(1, Math.min(600, Math.round(Number(data.targetSec) || 60)));
-      const bufferedSec = Math.max(0, Math.min(targetSec, Math.round(Number(data.bufferedSec) || 0)));
+      const ready = Boolean(data.ready);
+      const loadedBytes = Math.max(0, Number(data.loadedBytes) || 0);
+      const totalBytes = Math.max(0, Number(data.totalBytes) || 0);
+      const rawPct = typeof data.percent === 'number'
+        ? data.percent
+        : (totalBytes > 0 ? Math.round((loadedBytes / totalBytes) * 100) : 0);
+      const preloadPct = ready ? 100 : Math.max(0, Math.min(99, Math.round(rawPct)));
+
       user.readyMediaId = mediaId;
-      user.targetSec = targetSec;
-      user.bufferedSec = bufferedSec;
-      user.isReady = Boolean(data.ready);
+      user.preloadPct = preloadPct;
+      user.loadedBytes = loadedBytes;
+      user.totalBytes = totalBytes;
+      user.isReady = ready;
 
       io.to(ch).emit('room:users', { users: serializeUsers(room) });
       checkAllReadyAndStart(room);
