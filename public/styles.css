@@ -710,6 +710,34 @@ select:focus {
   background: var(--green);
 }
 
+.preload-global-wrap {
+  margin: 0 0 12px;
+  padding: 10px;
+  border: 1px solid var(--border-dark);
+  background: var(--bg-alt);
+}
+
+.preload-global-text {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink);
+  margin-bottom: 6px;
+}
+
+.preload-bar-lg {
+  height: 12px;
+}
+
+.threshold-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+  white-space: nowrap;
+}
+
 .preload-self-stats {
   margin: 0 0 12px;
   padding: 7px 10px;

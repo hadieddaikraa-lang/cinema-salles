@@ -177,6 +177,12 @@
             <div class="preload-box">
               <p id="preloadTitle" class="preload-title">Chargement du film avant démarrage…</p>
               <p id="preloadSub" class="preload-sub">Tout le monde charge le film avant de commencer. La lecture démarre ensuite ensemble sur Pause / Lecture.</p>
+              <div id="preloadGlobalWrap" class="preload-global-wrap">
+                <div id="preloadGlobalText" class="preload-global-text mono">Global : 0% | Reste : 100% | ETA : --:-- | Écoulé : 00:00</div>
+                <div class="preload-bar preload-bar-lg">
+                  <div id="preloadGlobalBar" class="preload-fill"></div>
+                </div>
+              </div>
               <div id="preloadSelfStats" class="preload-self-stats mono hidden"></div>
               <div id="preloadUsersList" class="preload-users-list"></div>
               <div class="preload-footer">
@@ -184,6 +190,15 @@
                   <button id="unlockAudioBtn" type="button" class="btn btn-dark btn-sm">Activer le son</button>
                   <span id="audioUnlockedBadge" class="audio-ok-badge hidden">Son activé</span>
                 </div>
+                <label class="threshold-label">
+                  Attendre :
+                  <select id="preloadThresholdSelect" class="ctrl-select" aria-label="Pourcentage à attendre">
+                    <option value="100" selected>100% (complet)</option>
+                    <option value="50">50%</option>
+                    <option value="25">25%</option>
+                    <option value="10">10%</option>
+                  </select>
+                </label>
                 <button id="forceStartBtn" type="button" class="btn btn-outline btn-sm">Lancer maintenant</button>
               </div>
             </div>

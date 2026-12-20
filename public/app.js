@@ -34,6 +34,8 @@
       mediaId: null,
       isPlaying: false,
       waitingForAllReady: false,
+      requiredPreloadPct: 100,
+      preloadStartedAt: null,
       position: 0,
       updatedAt: Date.now(),
       playbackRate: 1,
@@ -54,10 +56,12 @@
     preloadSentKey: '',
     preloadReadySent: false,
     blobUrl: null,
+    blobCache: new Map(), // mediaId -> { blobUrl, size, mimeType }
     downloadedMediaId: null,
     downloadAbortController: null,
     isDownloadingFull: false,
     preloadIsLateJoiner: false,
+    preloadLocalStartedAt: 0,
     audioUnlocked: false,
     audioCtx: null,
     userMuted: false,
@@ -130,10 +134,14 @@
     preloadOverlay: $('preloadOverlay'),
     preloadTitle: $('preloadTitle'),
     preloadSub: $('preloadSub'),
+    preloadGlobalWrap: $('preloadGlobalWrap'),
+    preloadGlobalText: $('preloadGlobalText'),
+    preloadGlobalBar: $('preloadGlobalBar'),
     preloadSelfStats: $('preloadSelfStats'),
     preloadUsersList: $('preloadUsersList'),
     unlockAudioBtn: $('unlockAudioBtn'),
     audioUnlockedBadge: $('audioUnlockedBadge'),
+    preloadThresholdSelect: $('preloadThresholdSelect'),
     forceStartBtn: $('forceStartBtn'),
     unlockOverlay: $('unlockOverlay'),
     unlockText: $('unlockText'),
@@ -568,6 +576,7 @@
     state.pendingLiveSync = false;
     stopPreloadMonitor();
     cleanupCurrentDownloadAndBlob();
+    clearBlobCache();
     dom.preloadOverlay.classList.add('hidden');
     clearAudioWarning();
     dom.video.pause();
@@ -605,6 +614,7 @@
 
     const socket = io({
       auth: { token: state.token },
+      transports: ['websocket', 'polling'],
       reconnection: true,
       reconnectionAttempts: Infinity,
       reconnectionDelay: 1000,
@@ -727,8 +737,20 @@
       const actor = data.actor || 'Partenaire';
       const actionType = data.actionType;
 
+      if (actionType === 'thresholdChanged') {
+        const newThreshold = Number(state.playback.requiredPreloadPct) || 100;
+        if (dom.preloadThresholdSelect) dom.preloadThresholdSelect.value = String(newThreshold);
+        showSyncToast(`Seuil d'attente : ${newThreshold}%`, 2200);
+        if (state.isDownloadingFull && newThreshold < 100 && state.activeMedia) {
+          cleanupCurrentDownloadAndBlob();
+          fallbackToDirectStreaming(state.activeMedia, state.preloadIsLateJoiner, newThreshold);
+        }
+        renderPreloadGlobal();
+        return;
+      }
+
       // If this client is still downloading the film (late joiner or initial load),
-      // do NOT interrupt its download — it will jump straight to live position upon reaching 100%.
+      // do NOT interrupt its download — it will jump straight to live position upon reaching target.
       if (state.isDownloadingFull && actionType !== 'allReadyStart') {
         if (actionType === 'play' || actionType === 'pause' || actionType === 'seek') {
           updatePreloadHeaderCopy();
@@ -814,8 +836,9 @@
       const livePos = getExpectedPosition(state.playback);
       dom.unlockText.textContent = `Appuyer ici pour lancer avec le son (${formatTime(livePos)})`;
     }
-    if (state.preloadIsLateJoiner && !dom.preloadOverlay.classList.contains('hidden')) {
-      updatePreloadHeaderCopy();
+    if (!dom.preloadOverlay.classList.contains('hidden')) {
+      renderPreloadGlobal();
+      if (state.preloadIsLateJoiner) updatePreloadHeaderCopy();
     }
     updateMovieInfoBar();
   }, 1000);
@@ -881,6 +904,27 @@
   // -------------------------------------------------------------------------
   // Full-Film Preload into Local Blob + Late-Joiner Catch-Up Engine
   // -------------------------------------------------------------------------
+  function clearBlobCache() {
+    for (const entry of state.blobCache.values()) {
+      try { URL.revokeObjectURL(entry.blobUrl); } catch { /* ignore */ }
+    }
+    state.blobCache.clear();
+    state.blobUrl = null;
+  }
+
+  function storeInBlobCache(mediaId, blobUrl, size, mimeType) {
+    // Keep max 2 cached videos to protect RAM on mobile/iPad
+    if (state.blobCache.size >= 2 && !state.blobCache.has(mediaId)) {
+      const oldestKey = state.blobCache.keys().next().value;
+      const oldest = state.blobCache.get(oldestKey);
+      if (oldest && oldest.blobUrl) {
+        try { URL.revokeObjectURL(oldest.blobUrl); } catch { /* ignore */ }
+      }
+      state.blobCache.delete(oldestKey);
+    }
+    state.blobCache.set(mediaId, { blobUrl, size, mimeType });
+  }
+
   function cleanupCurrentDownloadAndBlob() {
     if (state.downloadAbortController) {
       try { state.downloadAbortController.abort(); } catch { /* ignore */ }
@@ -888,25 +932,74 @@
     }
     state.isDownloadingFull = false;
     state.downloadedMediaId = null;
-    if (state.blobUrl) {
-      try { URL.revokeObjectURL(state.blobUrl); } catch { /* ignore */ }
-      state.blobUrl = null;
-    }
+    // Do NOT revoke blobUrl here if it is stored in blobCache
+    state.blobUrl = null;
   }
 
   function updatePreloadHeaderCopy() {
+    const reqPct = Number(state.playback.requiredPreloadPct) || 100;
+    if (dom.preloadThresholdSelect) dom.preloadThresholdSelect.value = String(reqPct);
     if (state.preloadIsLateJoiner) {
       const livePos = getExpectedPosition(state.playback);
       dom.preloadTitle.textContent = 'Chargement du film avant de rejoindre la salle…';
       dom.preloadSub.textContent = state.playback.isPlaying
-        ? `Les autres sont actuellement à ${formatTime(livePos)}. Dès que votre chargement atteint 100%, vous les rejoindrez automatiquement à ce point.`
-        : `La salle est en pause à ${formatTime(livePos)}. Dès que votre chargement atteint 100%, vous serez placé au même endroit.`;
+        ? `Les autres sont actuellement à ${formatTime(livePos)}. Dès que votre chargement atteint ${reqPct}%, vous les rejoindrez automatiquement à ce point.`
+        : `La salle est en pause à ${formatTime(livePos)}. Dès que votre chargement atteint ${reqPct}%, vous serez placé au même endroit.`;
       dom.forceStartBtn.classList.add('hidden');
+      if (dom.preloadThresholdSelect?.parentElement) dom.preloadThresholdSelect.parentElement.classList.add('hidden');
     } else {
-      dom.preloadTitle.textContent = 'Chargement du film pour tout le monde…';
-      dom.preloadSub.textContent = 'Tout le monde charge le film avant de commencer. La lecture démarre ensuite ensemble sur Pause / Lecture.';
+      dom.preloadTitle.textContent = reqPct === 100
+        ? 'Chargement complet du film pour tout le monde…'
+        : `Préchargement à ${reqPct}% pour tout le monde…`;
+      dom.preloadSub.textContent = reqPct === 100
+        ? 'Tout le monde charge le film avant de commencer (4 flux parallèles). Ensuite : Pause / Lecture instantanés.'
+        : `La lecture démarre automatiquement dès que tout le monde atteint ${reqPct}%.`;
       dom.forceStartBtn.classList.remove('hidden');
+      if (dom.preloadThresholdSelect?.parentElement) dom.preloadThresholdSelect.parentElement.classList.remove('hidden');
     }
+  }
+
+  function renderPreloadGlobal() {
+    if (!dom.preloadGlobalText || !dom.preloadGlobalBar) return;
+    const activeId = state.activeMedia?.id || state.playback?.mediaId;
+    const connected = state.users.filter((u) => u.connected);
+    const reqPct = Number(state.playback.requiredPreloadPct) || 100;
+
+    if (connected.length === 0) return;
+
+    let sumPct = 0;
+    let readyCount = 0;
+    let maxEta = null;
+
+    for (const u of connected) {
+      const sameMedia = u.readyMediaId === activeId;
+      const isReady = Boolean(sameMedia && (u.isReady || (Number(u.preloadPct) || 0) >= reqPct));
+      const pct = isReady ? Math.max(reqPct, Number(u.preloadPct) || reqPct) : (sameMedia ? Math.max(0, Number(u.preloadPct) || 0) : 0);
+      sumPct += Math.min(100, pct);
+      if (isReady) {
+        readyCount += 1;
+      } else if (sameMedia && typeof u.etaSec === 'number' && Number.isFinite(u.etaSec) && u.etaSec > 0) {
+        maxEta = maxEta === null ? u.etaSec : Math.max(maxEta, u.etaSec);
+      }
+    }
+
+    const avgPct = Math.round(sumPct / connected.length);
+    const remainingPct = Math.max(0, reqPct - avgPct);
+    const startedAt = state.preloadIsLateJoiner
+      ? (state.preloadLocalStartedAt || Date.now())
+      : (state.playback.preloadStartedAt || state.preloadLocalStartedAt || Date.now());
+    const elapsedSec = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+    const barPct = reqPct > 0 ? Math.min(100, Math.round((avgPct / reqPct) * 100)) : avgPct;
+
+    dom.preloadGlobalBar.style.width = `${barPct}%`;
+    dom.preloadGlobalBar.classList.toggle('ready', readyCount === connected.length);
+
+    const etaText = readyCount === connected.length
+      ? '00:00'
+      : (maxEta !== null ? `~${formatEta(maxEta)}` : '--:--');
+
+    dom.preloadGlobalText.textContent =
+      `Global : ${avgPct}% / ${reqPct}% | Reste : ${remainingPct}% | ETA : ${etaText} | Écoulé : ${formatEta(elapsedSec)} | Prêts : ${readyCount}/${connected.length}`;
   }
 
   function renderPreloadUsers() {
@@ -914,13 +1007,17 @@
     dom.preloadUsersList.innerHTML = '';
     const activeId = state.activeMedia?.id || state.playback?.mediaId;
     const connected = state.users.filter((u) => u.connected);
+    const reqPct = Number(state.playback.requiredPreloadPct) || 100;
 
     for (const u of connected) {
       const sameMedia = u.readyMediaId === activeId;
-      const ready = Boolean(sameMedia && u.isReady);
-      const pct = ready ? 100 : (sameMedia ? Math.min(99, Math.max(0, Number(u.preloadPct) || 0)) : 0);
+      const ready = Boolean(sameMedia && (u.isReady || (Number(u.preloadPct) || 0) >= reqPct));
+      const pct = ready ? Math.max(reqPct, Number(u.preloadPct) || reqPct) : (sameMedia ? Math.min(99, Math.max(0, Number(u.preloadPct) || 0)) : 0);
+      const remaining = Math.max(0, reqPct - pct);
       const loaded = sameMedia ? Number(u.loadedBytes) || 0 : 0;
       const total = sameMedia ? Number(u.totalBytes) || 0 : 0;
+      const speed = sameMedia ? Number(u.speedBps) || 0 : 0;
+      const eta = sameMedia && typeof u.etaSec === 'number' && u.etaSec > 0 ? u.etaSec : null;
 
       const row = document.createElement('div');
       row.className = 'preload-user-row';
@@ -934,11 +1031,13 @@
       const statusEl = document.createElement('span');
       statusEl.className = 'preload-user-status mono' + (ready ? ' ready' : '');
       if (ready) {
-        statusEl.textContent = '100% — Prêt';
-      } else if (total > 0) {
-        statusEl.textContent = `${pct}% (${formatBytes(loaded)} / ${formatBytes(total)})`;
+        statusEl.textContent = `${pct}% — Prêt`;
       } else {
-        statusEl.textContent = `${pct}%`;
+        const details = [`reste ${remaining}%`];
+        if (speed > 0) details.push(`${formatBytes(speed)}/s`);
+        if (eta !== null) details.push(`~${formatEta(eta)}`);
+        if (total > 0) details.push(`${formatBytes(loaded)} / ${formatBytes(total)}`);
+        statusEl.textContent = `${pct}% (${details.join(' · ')})`;
       }
 
       meta.appendChild(nameEl);
@@ -949,13 +1048,15 @@
 
       const fill = document.createElement('div');
       fill.className = 'preload-fill' + (ready ? ' ready' : '');
-      fill.style.width = `${pct}%`;
+      fill.style.width = `${Math.min(100, Math.round((pct / reqPct) * 100))}%`;
 
       bar.appendChild(fill);
       row.appendChild(meta);
       row.appendChild(bar);
       dom.preloadUsersList.appendChild(row);
     }
+
+    renderPreloadGlobal();
   }
 
   function stopPreloadMonitor() {
@@ -970,24 +1071,28 @@
     if (dom.preloadSelfStats) dom.preloadSelfStats.classList.add('hidden');
   }
 
-  function emitPreloadProgress(mediaId, percent, loadedBytes, totalBytes, ready) {
+  function emitPreloadProgress(mediaId, percent, loadedBytes, totalBytes, ready, speedBps = 0, etaSec = null) {
     if (!state.socket || !state.socket.connected) return;
+    const reqPct = Number(state.playback.requiredPreloadPct) || 100;
     state.socket.emit('player:preload', {
       mediaId,
-      percent: ready ? 100 : Math.max(0, Math.min(99, Math.round(percent))),
+      percent: ready ? Math.max(reqPct, Math.min(100, Math.round(percent || reqPct))) : Math.max(0, Math.min(99, Math.round(percent))),
       loadedBytes: Math.max(0, Math.round(loadedBytes || 0)),
       totalBytes: Math.max(0, Math.round(totalBytes || 0)),
+      speedBps: Math.max(0, Math.round(speedBps || 0)),
+      etaSec: (typeof etaSec === 'number' && Number.isFinite(etaSec) && etaSec >= 0) ? Math.round(etaSec) : null,
       ready: Boolean(ready),
     });
   }
 
-  function finalizeLoadedMedia(media, isLateJoiner, loadedBytes, totalBytes) {
+  function finalizeLoadedMedia(media, isLateJoiner, loadedBytes, totalBytes, { pctOverride = 100, cacheLabel = '' } = {}) {
     state.isDownloadingFull = false;
     state.downloadedMediaId = media.id;
     state.preloadReadySent = true;
-    dom.preloadSelfStats.textContent = totalBytes > 0
-      ? `Téléchargement terminé : ${formatBytes(loadedBytes)} / ${formatBytes(totalBytes)}`
-      : 'Vidéo prête en mémoire locale';
+    const elapsedSec = Math.max(0, Math.round((Date.now() - (state.preloadLocalStartedAt || Date.now())) / 1000));
+    dom.preloadSelfStats.textContent = cacheLabel || (totalBytes > 0
+      ? `Prêt (${pctOverride}%) : ${formatBytes(loadedBytes)} / ${formatBytes(totalBytes)} en ${formatEta(elapsedSec)}`
+      : `Prêt (${pctOverride}%) en ${formatEta(elapsedSec)}`);
     dom.preloadSelfStats.classList.remove('hidden');
 
     if (!state.userMuted) {
@@ -995,33 +1100,37 @@
       if (dom.video.volume === 0) dom.video.volume = 1;
     }
 
-    emitPreloadProgress(media.id, 100, loadedBytes, totalBytes || loadedBytes, true);
+    emitPreloadProgress(media.id, pctOverride, loadedBytes, totalBytes || loadedBytes, true, 0, 0);
     renderPreloadUsers();
 
-    // Late joiner (or room already playing/paused past initial barrier): jump directly to everyone's live point
     if (isLateJoiner || !state.playback.waitingForAllReady) {
       stopPreloadMonitor();
       dom.preloadOverlay.classList.add('hidden');
       const livePos = getExpectedPosition(state.playback);
       applyRemoteState(state.playback, Date.now() + state.clockOffset, { forceSeek: true });
-      showSyncToast(`Film chargé — synchronisé à ${formatTime(livePos)}`, 3200);
+      showSyncToast(`Prêt — synchronisé à ${formatTime(livePos)}`, 3200);
     }
   }
 
-  function fallbackToDirectStreaming(media, isLateJoiner) {
+  function fallbackToDirectStreaming(media, isLateJoiner, targetPctOverride = null) {
+    const reqPct = targetPctOverride || Number(state.playback.requiredPreloadPct) || 100;
     const streamUrl = appendTokenToUrl(media.streamUrl);
-    dom.preloadSelfStats.textContent = 'Fichier volumineux — passage en préchargement direct…';
+    dom.preloadSelfStats.textContent = reqPct < 100
+      ? `Mode rapide : préchargement jusqu'à ${reqPct}%…`
+      : 'Fichier volumineux — passage en préchargement direct…';
     dom.preloadSelfStats.classList.remove('hidden');
 
     setRemoteGuard(600);
-    dom.video.pause();
-    dom.video.setAttribute('src', streamUrl);
-    dom.video.load();
-    attachSubtitleTrack(media, false);
+    if (dom.video.getAttribute('src') !== streamUrl) {
+      dom.video.pause();
+      dom.video.setAttribute('src', streamUrl);
+      dom.video.load();
+      attachSubtitleTrack(media, false);
+    }
 
     let lastPct = 0;
     let lastEmit = 0;
-    const stallStart = Date.now();
+    const startedAt = Date.now();
     if (state.preloadTimer) clearInterval(state.preloadTimer);
     state.preloadTimer = setInterval(() => {
       if (!state.activeMedia || state.activeMedia.id !== media.id) {
@@ -1031,23 +1140,120 @@
       const dur = Number.isFinite(dom.video.duration) && dom.video.duration > 0 ? dom.video.duration : 0;
       const buf = dom.video.buffered;
       const endSec = (buf && buf.length > 0) ? buf.end(buf.length - 1) : 0;
-      const pct = dur > 0 ? Math.min(99, Math.round((endSec / dur) * 100)) : Math.min(95, lastPct + 10);
+      const pct = dur > 0 ? Math.min(100, Math.round((endSec / dur) * 100)) : Math.min(reqPct, lastPct + 8);
       lastPct = Math.max(lastPct, pct);
 
       const now = Date.now();
+      const elapsedSec = Math.max(0.2, (now - startedAt) / 1000);
+      const pctPerSec = lastPct > 0 ? lastPct / elapsedSec : 0;
+      const etaSec = pctPerSec > 0 ? Math.max(0, reqPct - lastPct) / pctPerSec : null;
+
+      dom.preloadSelfStats.textContent = `Buffer : ${lastPct}% / ${reqPct}% (reste ${Math.max(0, reqPct - lastPct)}%) · ETA ${etaSec !== null ? formatEta(etaSec) : '--:--'}`;
+
       if (now - lastEmit > 400) {
         lastEmit = now;
-        emitPreloadProgress(media.id, lastPct, 0, 0, false);
+        emitPreloadProgress(media.id, lastPct, 0, 0, false, 0, etaSec);
         renderPreloadUsers();
       }
 
-      const ready = dom.video.readyState >= 4 || (dom.video.readyState >= 3 && now - stallStart > 4000) || (dur > 0 && endSec >= dur - 1);
+      const ready = lastPct >= reqPct
+        || dom.video.readyState >= 4
+        || (dom.video.readyState >= 3 && elapsedSec > 4 && reqPct <= 50)
+        || (dur > 0 && endSec >= dur - 1);
       if (ready) {
         clearInterval(state.preloadTimer);
         state.preloadTimer = null;
-        finalizeLoadedMedia(media, isLateJoiner, 0, 0);
+        finalizeLoadedMedia(media, isLateJoiner, 0, 0, { pctOverride: Math.max(lastPct, reqPct) });
       }
-    }, 450);
+    }, 350);
+  }
+
+  /**
+   * 4-stream parallel HTTP Range downloader for maximum speed into a local Blob.
+   */
+  async function downloadInParallelRanges(streamUrl, totalBytes, mimeType, media, ac, startedAt) {
+    const SLICE_SIZE = 4 * 1024 * 1024; // 4 MB slices
+    const CONCURRENCY = 4;
+    const numSlices = Math.ceil(totalBytes / SLICE_SIZE);
+    const orderedChunks = new Array(numSlices);
+    let nextSlice = 0;
+    let loadedBytes = 0;
+    let lastEmitAt = 0;
+
+    const updateMetrics = (force = false) => {
+      const now = Date.now();
+      if (!force && now - lastEmitAt < 250) return;
+      lastEmitAt = now;
+      const elapsedSec = Math.max(0.15, (now - startedAt) / 1000);
+      const speedBps = loadedBytes / elapsedSec;
+      const pct = totalBytes > 0 ? Math.min(99, Math.round((loadedBytes / totalBytes) * 100)) : 50;
+      const remBytes = Math.max(0, totalBytes - loadedBytes);
+      const etaSec = speedBps > 0 ? remBytes / speedBps : null;
+
+      dom.preloadSelfStats.textContent =
+        `4 flux parallèles · ${pct}% (reste ${100 - pct}%) · ${formatBytes(loadedBytes)} / ${formatBytes(totalBytes)} · ${formatBytes(speedBps)}/s · ETA ${etaSec !== null ? formatEta(etaSec) : '--:--'}`;
+      emitPreloadProgress(media.id, pct, loadedBytes, totalBytes, false, speedBps, etaSec);
+      renderPreloadUsers();
+    };
+
+    async function fetchSlice(index) {
+      const start = index * SLICE_SIZE;
+      const end = Math.min(start + SLICE_SIZE - 1, totalBytes - 1);
+      const expected = end - start + 1;
+
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        if (ac.signal.aborted) throw new DOMException('Aborted', 'AbortError');
+        let sliceLoaded = 0;
+        try {
+          const resp = await fetch(streamUrl, {
+            headers: { Range: `bytes=${start}-${end}` },
+            signal: ac.signal,
+          });
+          if (resp.status !== 206 && resp.status !== 200) {
+            throw new Error(`HTTP ${resp.status}`);
+          }
+          const parts = [];
+          const reader = resp.body.getReader();
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value) {
+              parts.push(value);
+              sliceLoaded += value.byteLength;
+              loadedBytes += value.byteLength;
+              updateMetrics();
+            }
+          }
+          if (sliceLoaded !== expected && resp.status === 206) {
+            throw new Error(`Incomplete slice ${sliceLoaded}/${expected}`);
+          }
+          orderedChunks[index] = new Blob(parts);
+          return;
+        } catch (err) {
+          loadedBytes = Math.max(0, loadedBytes - sliceLoaded);
+          if (err && err.name === 'AbortError') throw err;
+          if (attempt === 2) throw err;
+          await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+        }
+      }
+    }
+
+    const workers = [];
+    const workerCount = Math.min(CONCURRENCY, numSlices);
+    for (let w = 0; w < workerCount; w += 1) {
+      workers.push((async () => {
+        while (true) {
+          const idx = nextSlice;
+          nextSlice += 1;
+          if (idx >= numSlices) return;
+          await fetchSlice(idx);
+        }
+      })());
+    }
+
+    await Promise.all(workers);
+    updateMetrics(true);
+    return new Blob(orderedChunks, { type: mimeType });
   }
 
   async function startFullFilmPreload(media, { isLateJoiner = false } = {}) {
@@ -1059,6 +1265,7 @@
 
     state.preloadMediaId = media.id;
     state.preloadIsLateJoiner = Boolean(isLateJoiner);
+    state.preloadLocalStartedAt = Date.now();
     state.isDownloadingFull = true;
 
     const ac = new AbortController();
@@ -1069,11 +1276,31 @@
     dom.unlockOverlay.classList.add('hidden');
     clearAudioWarning();
     updatePreloadHeaderCopy();
-    dom.preloadSelfStats.textContent = 'Connexion au flux vidéo…';
-    dom.preloadSelfStats.classList.remove('hidden');
     dom.preloadOverlay.classList.remove('hidden');
 
-    emitPreloadProgress(media.id, 0, 0, Number(media.size) || 0, false);
+    // Instant 0ms load from client Blob cache!
+    const cached = state.blobCache.get(media.id);
+    if (cached && cached.blobUrl) {
+      state.blobUrl = cached.blobUrl;
+      dom.video.setAttribute('src', cached.blobUrl);
+      dom.video.load();
+      attachSubtitleTrack(media, false);
+      finalizeLoadedMedia(media, isLateJoiner, cached.size, cached.size, {
+        pctOverride: 100,
+        cacheLabel: `Chargé instantanément depuis le cache local (${formatBytes(cached.size)})`,
+      });
+      return;
+    }
+
+    const reqPct = Number(state.playback.requiredPreloadPct) || 100;
+    if (reqPct < 100) {
+      fallbackToDirectStreaming(media, isLateJoiner, reqPct);
+      return;
+    }
+
+    dom.preloadSelfStats.textContent = 'Analyse du fichier vidéo…';
+    dom.preloadSelfStats.classList.remove('hidden');
+    emitPreloadProgress(media.id, 0, 0, Number(media.size) || 0, false, 0, null);
     renderPreloadUsers();
 
     const isMobile = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
@@ -1081,7 +1308,7 @@
     const knownSize = Number(media.size) || 0;
 
     if (knownSize > MAX_BLOB_BYTES) {
-      fallbackToDirectStreaming(media, isLateJoiner);
+      fallbackToDirectStreaming(media, isLateJoiner, 100);
       return;
     }
 
@@ -1089,72 +1316,102 @@
     const startedAt = Date.now();
 
     try {
-      const resp = await fetch(streamUrl, { signal: ac.signal });
-      if (!resp.ok || !resp.body) {
-        fallbackToDirectStreaming(media, isLateJoiner);
+      // Fast HEAD probe for parallel Range download discovery
+      let headSize = knownSize;
+      let acceptRanges = '';
+      let headType = '';
+      try {
+        const headResp = await fetch(streamUrl, { method: 'HEAD', signal: ac.signal });
+        if (headResp.ok) {
+          headSize = Number(headResp.headers.get('content-length') || 0) || knownSize;
+          acceptRanges = (headResp.headers.get('accept-ranges') || '').toLowerCase();
+          headType = (headResp.headers.get('content-type') || '').split(';')[0].trim();
+        }
+      } catch (err) {
+        if (err && err.name === 'AbortError') return;
+      }
+
+      if (headSize > MAX_BLOB_BYTES) {
+        fallbackToDirectStreaming(media, isLateJoiner, 100);
         return;
       }
 
-      const contentLengthHeader = Number(resp.headers.get('content-length') || 0);
-      const totalBytes = contentLengthHeader || knownSize || 0;
-      if (totalBytes > MAX_BLOB_BYTES) {
-        ac.abort();
-        fallbackToDirectStreaming(media, isLateJoiner);
-        return;
-      }
+      let blob = null;
+      let finalSize = headSize;
 
-      const rawType = (resp.headers.get('content-type') || '').split(';')[0].trim();
-      const mimeType = (!rawType || rawType === 'application/octet-stream')
-        ? (media.mimeType || 'video/mp4')
-        : rawType;
+      if (acceptRanges === 'bytes' && headSize >= 4 * 1024 * 1024) {
+        const mimeType = (!headType || headType === 'application/octet-stream')
+          ? (media.mimeType || 'video/mp4')
+          : headType;
+        blob = await downloadInParallelRanges(streamUrl, headSize, mimeType, media, ac, startedAt);
+        finalSize = blob.size;
+      } else {
+        // Single-stream fallback download
+        const resp = await fetch(streamUrl, { signal: ac.signal });
+        if (!resp.ok || !resp.body) {
+          fallbackToDirectStreaming(media, isLateJoiner, 100);
+          return;
+        }
+        const totalBytes = Number(resp.headers.get('content-length') || 0) || headSize || 0;
+        if (totalBytes > MAX_BLOB_BYTES) {
+          ac.abort();
+          fallbackToDirectStreaming(media, isLateJoiner, 100);
+          return;
+        }
+        const rawType = (resp.headers.get('content-type') || '').split(';')[0].trim();
+        const mimeType = (!rawType || rawType === 'application/octet-stream')
+          ? (media.mimeType || 'video/mp4')
+          : rawType;
 
-      const reader = resp.body.getReader();
-      let chunks = [];
-      let loadedBytes = 0;
-      let lastEmitAt = 0;
+        const reader = resp.body.getReader();
+        let chunks = [];
+        let loadedBytes = 0;
+        let lastEmitAt = 0;
 
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value) {
-          chunks.push(value);
-          loadedBytes += value.byteLength;
-          if (loadedBytes > MAX_BLOB_BYTES) {
-            chunks = null;
-            ac.abort();
-            fallbackToDirectStreaming(media, isLateJoiner);
-            return;
-          }
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            chunks.push(value);
+            loadedBytes += value.byteLength;
+            if (loadedBytes > MAX_BLOB_BYTES) {
+              chunks = null;
+              ac.abort();
+              fallbackToDirectStreaming(media, isLateJoiner, 100);
+              return;
+            }
+            const now = Date.now();
+            if (now - lastEmitAt >= 260) {
+              lastEmitAt = now;
+              const elapsedSec = Math.max(0.15, (now - startedAt) / 1000);
+              const speedBps = loadedBytes / elapsedSec;
+              const pct = totalBytes > 0 ? Math.min(99, Math.round((loadedBytes / totalBytes) * 100)) : 50;
+              const etaSec = totalBytes > 0 && speedBps > 0 ? Math.max(0, totalBytes - loadedBytes) / speedBps : null;
 
-          const now = Date.now();
-          if (now - lastEmitAt >= 320) {
-            lastEmitAt = now;
-            const elapsedSec = Math.max(0.2, (now - startedAt) / 1000);
-            const speedBps = loadedBytes / elapsedSec;
-            const pct = totalBytes > 0 ? Math.min(99, Math.round((loadedBytes / totalBytes) * 100)) : 50;
-            const etaSec = totalBytes > 0 && speedBps > 0 ? Math.max(0, totalBytes - loadedBytes) / speedBps : 0;
-
-            dom.preloadSelfStats.textContent = totalBytes > 0
-              ? `${formatBytes(loadedBytes)} / ${formatBytes(totalBytes)} · ${formatBytes(speedBps)}/s · ETA ${formatEta(etaSec)}`
-              : `${formatBytes(loadedBytes)} reçus · ${formatBytes(speedBps)}/s`;
-            emitPreloadProgress(media.id, pct, loadedBytes, totalBytes, false);
-            renderPreloadUsers();
+              dom.preloadSelfStats.textContent = totalBytes > 0
+                ? `${pct}% (reste ${100 - pct}%) · ${formatBytes(loadedBytes)} / ${formatBytes(totalBytes)} · ${formatBytes(speedBps)}/s · ETA ${etaSec !== null ? formatEta(etaSec) : '--:--'}`
+                : `${formatBytes(loadedBytes)} reçus · ${formatBytes(speedBps)}/s`;
+              emitPreloadProgress(media.id, pct, loadedBytes, totalBytes, false, speedBps, etaSec);
+              renderPreloadUsers();
+            }
           }
         }
+        blob = new Blob(chunks, { type: mimeType });
+        chunks = null;
+        finalSize = loadedBytes;
       }
 
       if (ac.signal.aborted || !state.activeMedia || state.activeMedia.id !== media.id) {
-        chunks = null;
         return;
       }
 
-      const blob = new Blob(chunks, { type: mimeType });
-      chunks = null;
-      state.blobUrl = URL.createObjectURL(blob);
+      const blobUrl = URL.createObjectURL(blob);
+      storeInBlobCache(media.id, blobUrl, finalSize, blob.type);
+      state.blobUrl = blobUrl;
 
       setRemoteGuard(700);
       dom.video.pause();
-      dom.video.setAttribute('src', state.blobUrl);
+      dom.video.setAttribute('src', blobUrl);
       dom.video.load();
       attachSubtitleTrack(media, false);
 
@@ -1172,11 +1429,11 @@
         setTimeout(done, 4000);
       });
 
-      finalizeLoadedMedia(media, isLateJoiner, loadedBytes, totalBytes || loadedBytes);
+      finalizeLoadedMedia(media, isLateJoiner, finalSize, headSize || finalSize, { pctOverride: 100 });
     } catch (err) {
       if (err && err.name === 'AbortError') return;
-      console.warn('Full-film fetch failed, falling back to direct stream:', err);
-      fallbackToDirectStreaming(media, isLateJoiner);
+      console.warn('Parallel/full fetch failed, falling back to direct stream:', err);
+      fallbackToDirectStreaming(media, isLateJoiner, 100);
     }
   }
 
@@ -1184,6 +1441,13 @@
     unlockAudio();
     showSyncToast('Son activé', 1800);
   });
+
+  if (dom.preloadThresholdSelect) {
+    dom.preloadThresholdSelect.addEventListener('change', () => {
+      const threshold = Number(dom.preloadThresholdSelect.value) || 100;
+      emitPlaybackAction('setPreloadThreshold', { threshold });
+    });
+  }
 
   function updateMovieInfoBar() {
     if (!dom.stageMovieTitle) return;
@@ -1206,9 +1470,12 @@
       dom.stageMovieStatus.textContent = 'Chargement avant synchronisation…';
     } else {
       const pos = dom.video.readyState >= 1 ? (dom.video.currentTime || 0) : getExpectedPosition(state.playback);
+      const dur = Number.isFinite(dom.video.duration) && dom.video.duration > 0 ? dom.video.duration : 0;
+      const pct = dur > 0 ? ` (${Math.min(100, Math.round((pos / dur) * 100))}%)` : '';
+      const timeStr = dur > 0 ? `${formatTime(pos)} / ${formatTime(dur)}${pct}` : formatTime(pos);
       dom.stageMovieStatus.textContent = state.playback.isPlaying
-        ? `En lecture · ${formatTime(pos)}`
-        : `En pause · ${formatTime(pos)}`;
+        ? `En lecture · ${timeStr}`
+        : `En pause · ${timeStr}`;
     }
 
     if (state.library.length > 1) {
@@ -2053,11 +2320,12 @@
       const speedBps = e.loaded / elapsedSec;
       const etaSec = speedBps > 0 ? Math.max(0, e.total - e.loaded) / speedBps : 0;
 
-      dom.uploadPercent.textContent = `${pct.toFixed(1)}%`;
+      const rem = Math.max(0, 100 - pct);
+      dom.uploadPercent.textContent = `${pct.toFixed(1)}% (reste ${rem.toFixed(1)}%)`;
       dom.uploadProgressBar.style.width = `${pct}%`;
       dom.uploadBytes.textContent = `${formatBytes(e.loaded)} / ${formatBytes(e.total)}`;
       dom.uploadSpeed.textContent = `${formatBytes(speedBps)}/s`;
-      dom.uploadEta.textContent = `ETA ${formatEta(etaSec)}`;
+      dom.uploadEta.textContent = `Écoulé ${formatEta(elapsedSec)} · ETA ${formatEta(etaSec)}`;
     });
 
     xhr.addEventListener('load', () => {
