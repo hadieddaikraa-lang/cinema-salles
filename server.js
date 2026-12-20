@@ -460,7 +460,7 @@ export function createCineDuoApp(options = {}) {
   );
   const MAX_UPLOAD_GB = Number(options.maxUploadGb ?? process.env.MAX_UPLOAD_GB ?? 20);
   const MAX_UPLOAD_BYTES = Math.max(1, MAX_UPLOAD_GB) * 1024 * 1024 * 1024;
-  const STREAM_CHUNK_BYTES = Number(options.streamChunkBytes ?? process.env.STREAM_CHUNK_BYTES ?? 4 * 1024 * 1024);
+  const STREAM_CHUNK_BYTES = Number(options.streamChunkBytes ?? process.env.STREAM_CHUNK_BYTES ?? 8 * 1024 * 1024);
   const UPLOAD_DIR = path.resolve(options.uploadDir ?? process.env.UPLOAD_DIR ?? path.join(__dirname, 'uploads'));
   const SUBTITLES_DIR = path.join(UPLOAD_DIR, 'subtitles');
   const ROOMS_FILE = path.join(UPLOAD_DIR, 'rooms.json');
@@ -480,6 +480,8 @@ export function createCineDuoApp(options = {}) {
       mediaId,
       isPlaying: false,
       waitingForAllReady: false,
+      requiredPreloadPct: 100,
+      preloadStartedAt: null,
       position: 0,
       updatedAt: Date.now(),
       playbackRate: 1,
@@ -722,6 +724,8 @@ export function createCineDuoApp(options = {}) {
       preloadPct: Number(u.preloadPct) || 0,
       loadedBytes: Number(u.loadedBytes) || 0,
       totalBytes: Number(u.totalBytes) || 0,
+      speedBps: Number(u.speedBps) || 0,
+      etaSec: typeof u.etaSec === 'number' && Number.isFinite(u.etaSec) ? u.etaSec : null,
       isReady: Boolean(u.isReady),
     }));
   }
@@ -807,8 +811,8 @@ export function createCineDuoApp(options = {}) {
   // -------------------------------------------------------------------------
   // Google Drive Proxy Cache & Resolver
   // -------------------------------------------------------------------------
-  const driveCache = new Map(); // driveId -> { url, cookieHeader, expiresAt }
-  const DRIVE_CACHE_TTL_MS = 10 * 60 * 1000;
+  const driveCache = new Map(); // driveId -> { url, cookieHeader, contentLength, contentType, expiresAt }
+  const DRIVE_CACHE_TTL_MS = 30 * 60 * 1000;
 
   async function fetchDriveWithRedirects(initialUrl, { rangeHeader, cookieJar, signal, maxRedirects = 6 }) {
     let currentUrl = initialUrl;
@@ -942,9 +946,21 @@ export function createCineDuoApp(options = {}) {
     }
 
     if (resp.status === 200 || resp.status === 206) {
+      let totalLen = null;
+      const cr = resp.headers.get('content-range');
+      if (cr) {
+        const m = cr.match(/\/(\d+)$/);
+        if (m) totalLen = Number(m[1]);
+      } else {
+        const cl = resp.headers.get('content-length');
+        if (cl) totalLen = Number(cl);
+      }
+      const rawCt = resp.headers.get('content-type') || 'video/mp4';
       driveCache.set(driveId, {
         url: finalUrl,
         cookieHeader: serializeCookieJar(cookieJar),
+        contentLength: totalLen,
+        contentType: rawCt.includes('octet-stream') ? 'video/mp4' : rawCt,
         expiresAt: Date.now() + DRIVE_CACHE_TTL_MS,
       });
     }
@@ -1000,11 +1016,15 @@ export function createCineDuoApp(options = {}) {
     const connectedUsers = Array.from(room.users.values()).filter((u) => u.connected);
     if (connectedUsers.length === 0) return;
 
-    const allReady = connectedUsers.every((u) => u.isReady && u.readyMediaId === ps.mediaId);
+    const requiredPct = Number(ps.requiredPreloadPct) || 100;
+    const allReady = connectedUsers.every(
+      (u) => u.readyMediaId === ps.mediaId && (u.isReady || (Number(u.preloadPct) || 0) >= requiredPct)
+    );
     if (!allReady) return;
 
     const now = Date.now();
     ps.waitingForAllReady = false;
+    ps.preloadStartedAt = null;
     ps.isPlaying = true;
     ps.position = 0;
     ps.updatedAt = now;
@@ -1028,14 +1048,18 @@ export function createCineDuoApp(options = {}) {
       u.preloadPct = 0;
       u.loadedBytes = 0;
       u.totalBytes = 0;
+      u.speedBps = 0;
+      u.etaSec = null;
       u.isReady = false;
     }
 
+    const now = Date.now();
     room.playbackState.mediaId = item ? item.id : null;
     room.playbackState.isPlaying = false;
     room.playbackState.waitingForAllReady = Boolean(item);
+    room.playbackState.preloadStartedAt = item ? now : null;
     room.playbackState.position = 0;
-    room.playbackState.updatedAt = Date.now();
+    room.playbackState.updatedAt = now;
     room.playbackState.playbackRate = 1;
     room.playbackState.updatedBy = actorName || null;
     room.playbackState.version += 1;
@@ -1047,7 +1071,7 @@ export function createCineDuoApp(options = {}) {
     io.to(ch).emit('media:changed', { activeMedia: clientItem, actor: actorName || null });
     io.to(ch).emit('playback:state', {
       playbackState: { ...room.playbackState, livePosition: 0 },
-      serverNow: Date.now(),
+      serverNow: now,
       actor: actorName || null,
       actionType: 'mediaChanged',
     });
@@ -1357,6 +1381,7 @@ export function createCineDuoApp(options = {}) {
     try {
       busboy = Busboy({
         headers: req.headers,
+        highWaterMark: 256 * 1024,
         limits: { files: 1, fileSize: MAX_UPLOAD_BYTES },
       });
     } catch {
@@ -1378,7 +1403,7 @@ export function createCineDuoApp(options = {}) {
       fileMime = getMimeByExtension(ext);
       targetFilename = `${itemId}${ext}`;
       targetPath = path.join(UPLOAD_DIR, targetFilename);
-      writeStream = fs.createWriteStream(targetPath);
+      writeStream = fs.createWriteStream(targetPath, { highWaterMark: 256 * 1024 });
 
       finishPromise = new Promise((resolve, reject) => {
         writeStream.on('finish', resolve);
@@ -1680,7 +1705,7 @@ export function createCineDuoApp(options = {}) {
     let warning = null;
 
     const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), 12000);
+    const timer = setTimeout(() => ac.abort(), 6000);
     try {
       const probeResp = await openDriveStream(driveId, 'bytes=0-1023', ac.signal);
       if (probeResp.status === 200 || probeResp.status === 206) {
@@ -1831,6 +1856,47 @@ export function createCineDuoApp(options = {}) {
     res.json({ ok: true });
   });
 
+  app.head('/api/stream/drive/:driveId', requireAuth, async (req, res) => {
+    const driveId = req.params.driveId;
+    if (!/^[a-zA-Z0-9_-]{15,80}$/.test(driveId)) return res.status(400).end();
+
+    const cached = driveCache.get(driveId);
+    if (cached && cached.expiresAt > Date.now() && cached.contentLength) {
+      res.setHeader('Content-Type', cached.contentType || 'video/mp4');
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Content-Length', cached.contentLength);
+      res.setHeader('Cache-Control', 'private, max-age=3600');
+      return res.status(200).end();
+    }
+
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 6000);
+    try {
+      const probe = await openDriveStream(driveId, 'bytes=0-0', ac.signal);
+      let totalLen = null;
+      const cr = probe.headers.get('content-range');
+      if (cr) {
+        const m = cr.match(/\/(\d+)$/);
+        if (m) totalLen = Number(m[1]);
+      } else {
+        const cl = probe.headers.get('content-length');
+        if (cl) totalLen = Number(cl);
+      }
+      const rawCt = probe.headers.get('content-type') || 'video/mp4';
+      try { await probe.body?.cancel(); } catch { /* ignore */ }
+
+      res.setHeader('Content-Type', rawCt.includes('octet-stream') ? 'video/mp4' : rawCt);
+      res.setHeader('Accept-Ranges', 'bytes');
+      if (totalLen) res.setHeader('Content-Length', totalLen);
+      res.setHeader('Cache-Control', 'private, max-age=3600');
+      return res.status(200).end();
+    } catch {
+      return res.status(502).end();
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
   app.get('/api/stream/drive/:driveId', requireAuth, async (req, res) => {
     const driveId = req.params.driveId;
     if (!/^[a-zA-Z0-9_-]{15,80}$/.test(driveId)) {
@@ -1938,6 +2004,34 @@ export function createCineDuoApp(options = {}) {
     res.json({ ok: true, item: getClientLibraryItem(newItem) });
   });
 
+  app.head('/api/stream/url/:id', requireAuth, async (req, res) => {
+    const item = req.room.library.find((m) => m.id === req.params.id && m.type === 'url');
+    if (!item || !item.url) return res.status(404).end();
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 6000);
+    try {
+      const upstream = await fetch(item.url, {
+        method: 'HEAD',
+        headers: { 'User-Agent': FETCH_USER_AGENT },
+        redirect: 'follow',
+        signal: ac.signal,
+      });
+      if (!upstream.ok) return res.status(upstream.status || 502).end();
+      const rawType = upstream.headers.get('content-type') || 'video/mp4';
+      res.setHeader('Content-Type', rawType.includes('octet-stream') ? 'video/mp4' : rawType);
+      const ar = upstream.headers.get('accept-ranges');
+      if (ar) res.setHeader('Accept-Ranges', ar);
+      const cl = upstream.headers.get('content-length');
+      if (cl) res.setHeader('Content-Length', cl);
+      res.setHeader('Cache-Control', 'private, max-age=3600');
+      return res.status(200).end();
+    } catch {
+      return res.status(502).end();
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
   app.get('/api/stream/url/:id', requireAuth, async (req, res) => {
     const item = req.room.library.find((m) => m.id === req.params.id && m.type === 'url');
     if (!item || !item.url) {
@@ -1989,6 +2083,24 @@ export function createCineDuoApp(options = {}) {
   // -------------------------------------------------------------------------
   // Local Video Streaming with Full HTTP Range Support (iOS Safari ready)
   // -------------------------------------------------------------------------
+  app.head('/api/stream/local/:id', requireAuth, (req, res) => {
+    const item = req.room.library.find((m) => m.id === req.params.id && m.type === 'local');
+    if (!item || !item.filename) return res.status(404).end();
+    const filePath = path.join(UPLOAD_DIR, path.basename(item.filename));
+    let stat;
+    try {
+      stat = fs.statSync(filePath);
+    } catch {
+      return res.status(404).end();
+    }
+    const contentType = item.mimeType || getMimeByExtension(path.extname(filePath));
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Content-Length', stat.size);
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    return res.status(200).end();
+  });
+
   app.get('/api/stream/local/:id', requireAuth, (req, res) => {
     const item = req.room.library.find((m) => m.id === req.params.id && m.type === 'local');
     if (!item || !item.filename) {
@@ -2042,13 +2154,13 @@ export function createCineDuoApp(options = {}) {
       res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
       res.setHeader('Content-Length', chunkSize);
 
-      const stream = fs.createReadStream(filePath, { start, end });
+      const stream = fs.createReadStream(filePath, { start, end, highWaterMark: 256 * 1024 });
       res.on('close', () => stream.destroy());
       stream.pipe(res);
     } else {
       res.status(200);
       res.setHeader('Content-Length', total);
-      const stream = fs.createReadStream(filePath);
+      const stream = fs.createReadStream(filePath, { highWaterMark: 256 * 1024 });
       res.on('close', () => stream.destroy());
       stream.pipe(res);
     }
@@ -2124,6 +2236,8 @@ export function createCineDuoApp(options = {}) {
         preloadPct: 0,
         loadedBytes: 0,
         totalBytes: 0,
+        speedBps: 0,
+        etaSec: null,
         isReady: false,
       });
     }
@@ -2172,6 +2286,7 @@ export function createCineDuoApp(options = {}) {
 
       if (type === 'play' || type === 'forceStart') {
         ps.waitingForAllReady = false;
+        ps.preloadStartedAt = null;
         ps.isPlaying = true;
         ps.position = typeof payload.position === 'number' && Number.isFinite(payload.position)
           ? Math.max(0, payload.position)
@@ -2205,6 +2320,20 @@ export function createCineDuoApp(options = {}) {
       } else if (type === 'toggleBufferSync') {
         ps.autoPauseOnBuffer = Boolean(payload.enabled);
         ps.version += 1;
+      } else if (type === 'setPreloadThreshold') {
+        const allowed = new Set([10, 25, 50, 100]);
+        const threshold = Number(payload.threshold);
+        if (!allowed.has(threshold)) return;
+        ps.requiredPreloadPct = threshold;
+        ps.version += 1;
+        io.to(ch).emit('playback:state', {
+          playbackState: { ...ps, livePosition: getComputedPosition(room) },
+          serverNow: now,
+          actor,
+          actionType: 'thresholdChanged',
+        });
+        checkAllReadyAndStart(room);
+        return;
       } else {
         return;
       }
@@ -2226,18 +2355,25 @@ export function createCineDuoApp(options = {}) {
       const mediaId = String(data.mediaId || '');
       if (!mediaId || mediaId !== room.playbackState.mediaId) return;
 
-      const ready = Boolean(data.ready);
       const loadedBytes = Math.max(0, Number(data.loadedBytes) || 0);
       const totalBytes = Math.max(0, Number(data.totalBytes) || 0);
       const rawPct = typeof data.percent === 'number'
         ? data.percent
         : (totalBytes > 0 ? Math.round((loadedBytes / totalBytes) * 100) : 0);
-      const preloadPct = ready ? 100 : Math.max(0, Math.min(99, Math.round(rawPct)));
+      const requiredPct = Number(room.playbackState.requiredPreloadPct) || 100;
+      const ready = Boolean(data.ready) || rawPct >= requiredPct;
+      const preloadPct = ready ? Math.max(requiredPct, Math.min(100, Math.round(rawPct || requiredPct))) : Math.max(0, Math.min(99, Math.round(rawPct)));
+      const speedBps = Math.max(0, Number(data.speedBps) || 0);
+      const etaSec = (typeof data.etaSec === 'number' && Number.isFinite(data.etaSec) && data.etaSec >= 0)
+        ? Math.round(data.etaSec)
+        : null;
 
       user.readyMediaId = mediaId;
       user.preloadPct = preloadPct;
       user.loadedBytes = loadedBytes;
       user.totalBytes = totalBytes;
+      user.speedBps = speedBps;
+      user.etaSec = ready ? 0 : etaSec;
       user.isReady = ready;
 
       io.to(ch).emit('room:users', { users: serializeUsers(room) });
