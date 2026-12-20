@@ -1,0 +1,6 @@
+node_modules
+uploads
+.env
+.git
+*.log
+test_e2e.mjs

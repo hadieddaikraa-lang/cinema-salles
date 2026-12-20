@@ -1,0 +1,20 @@
+{
+  "name": "cine-duo",
+  "version": "1.0.0",
+  "description": "Private 2-person synchronized watch-party web app with MP4 upload, Google Drive streaming, and direct URL support.",
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test_e2e.mjs"
+  },
+  "dependencies": {
+    "busboy": "^1.6.0",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "socket.io": "^4.8.1"
+  },
+  "devDependencies": {
+    "socket.io-client": "^4.8.1"
+  }
+}

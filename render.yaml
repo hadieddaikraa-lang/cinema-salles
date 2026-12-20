@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: cinema-multi-salles
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    envVars:
+      - key: MAX_ROOMS
+        value: "10"
+      - key: SPECIAL_ROOM_CODE
+        value: "69"
+      - key: SPECIAL_ROOM_NAME
+        value: "Le cinéma de Hadi et Ayat"
+      - key: SPECIAL_ROOM_PASSWORD
+        sync: false
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: MAX_UPLOAD_GB
+        value: "20"
+      - key: NODE_ENV
+        value: production
