@@ -61,6 +61,10 @@
     bgAbortController: null,
     bgDownloadingMediaId: null,
     pendingBlobSwapMediaId: null,
+    prefetchTimer: null,
+    recoverAttempts: 0,
+    recoverTimer: null,
+    stallTimer: null,
     downloadedMediaId: null,
     downloadAbortController: null,
     isDownloadingFull: false,
@@ -765,20 +769,39 @@
         return;
       }
 
-      // If this client is still downloading the film (late joiner or initial load),
-      // do NOT interrupt its download — it will jump straight to live position upon reaching target.
-      if (state.isDownloadingFull && actionType !== 'allReadyStart') {
+      // ALWAYS honor forceStart and allReadyStart immediately — never block the launch button!
+      if (actionType === 'forceStart' || actionType === 'allReadyStart') {
+        stopPreloadMonitor();
+        state.isDownloadingFull = false;
+        state.preloadIsLateJoiner = false;
+        dom.preloadOverlay.classList.add('hidden');
+        if (state.activeMedia && !dom.video.getAttribute('src')) {
+          const cached = state.blobCache.get(state.activeMedia.id);
+          const fallbackSrc = (cached && cached.blobUrl) || appendTokenToUrl(state.activeMedia.streamUrl);
+          dom.video.setAttribute('src', fallbackSrc);
+          dom.video.load();
+          attachSubtitleTrack(state.activeMedia, false);
+        }
+        showSyncToast(
+          actionType === 'forceStart'
+            ? `Lecture lancée par ${actor}`
+            : 'Tout le monde est prêt — lecture lancée !',
+          3000
+        );
+        applyRemoteState(data.playbackState, data.serverNow, { forceSeek: true });
+        return;
+      }
+
+      // If this client is still loading (late joiner or initial load),
+      // do NOT interrupt its loading — it will jump straight to live position upon finishing.
+      if (state.isDownloadingFull) {
         if (actionType === 'play' || actionType === 'pause' || actionType === 'seek') {
           updatePreloadHeaderCopy();
         }
         return;
       }
 
-      if (actionType === 'allReadyStart') {
-        stopPreloadMonitor();
-        dom.preloadOverlay.classList.add('hidden');
-        showSyncToast('Tout le monde est prêt — lecture lancée !', 3000);
-      } else if (state.playback.waitingForAllReady && state.activeMedia) {
+      if (state.playback.waitingForAllReady && state.activeMedia) {
         if (!state.isDownloadingFull && state.downloadedMediaId !== state.activeMedia.id) {
           startFullFilmPreload(state.activeMedia, { isLateJoiner: false });
         }
@@ -967,7 +990,8 @@
         : (state.playback.isPlaying
             ? `Les autres sont actuellement à ${formatTime(livePos)}. Dès que votre chargement atteint ${reqPct}%, vous les rejoindrez automatiquement à ce point.`
             : `La salle est en pause à ${formatTime(livePos)}. Dès que votre chargement atteint ${reqPct}%, vous serez placé au même endroit.`);
-      dom.forceStartBtn.classList.add('hidden');
+      dom.forceStartBtn.textContent = 'Rejoindre maintenant';
+      dom.forceStartBtn.classList.remove('hidden');
       if (dom.preloadThresholdSelect?.parentElement) dom.preloadThresholdSelect.parentElement.classList.add('hidden');
     } else {
       dom.preloadTitle.textContent = isOneMin
@@ -980,6 +1004,7 @@
         : (reqPct === 100
             ? 'Tout le monde charge le film avant de commencer (4 flux parallèles). Ensuite : Pause / Lecture instantanés.'
             : `La lecture démarre automatiquement dès que tout le monde atteint ${reqPct}%.`);
+      dom.forceStartBtn.textContent = 'Lancer maintenant';
       dom.forceStartBtn.classList.remove('hidden');
       if (dom.preloadThresholdSelect?.parentElement) dom.preloadThresholdSelect.parentElement.classList.remove('hidden');
     }
@@ -1200,9 +1225,9 @@
   /**
    * 4-stream parallel HTTP Range downloader for maximum speed into a local Blob.
    */
-  async function downloadInParallelRanges(streamUrl, totalBytes, mimeType, media, ac, startedAt, onProgress = null) {
+  async function downloadInParallelRanges(streamUrl, totalBytes, mimeType, media, ac, startedAt, onProgress = null, concurrency = 4) {
     const SLICE_SIZE = 4 * 1024 * 1024; // 4 MB slices
-    const CONCURRENCY = 4;
+    const CONCURRENCY = Math.max(1, Math.min(4, concurrency));
     const numSlices = Math.ceil(totalBytes / SLICE_SIZE);
     const orderedChunks = new Array(numSlices);
     let nextSlice = 0;
@@ -1310,6 +1335,18 @@
       try { state.bgAbortController.abort(); } catch { /* ignore */ }
       state.bgAbortController = null;
     }
+    if (state.prefetchTimer) {
+      clearInterval(state.prefetchTimer);
+      state.prefetchTimer = null;
+    }
+    if (state.stallTimer) {
+      clearTimeout(state.stallTimer);
+      state.stallTimer = null;
+    }
+    if (state.recoverTimer) {
+      clearTimeout(state.recoverTimer);
+      state.recoverTimer = null;
+    }
     state.bgDownloadingMediaId = null;
     state.pendingBlobSwapMediaId = null;
     if (dom.bgDownloadBadge) {
@@ -1317,6 +1354,81 @@
       dom.bgDownloadBadge.classList.remove('done');
       dom.bgDownloadBadge.classList.add('hidden');
     }
+  }
+
+  /**
+   * Sliding-window part preloader for very large movies (> 500 MB mobile / > 1 GB PC, e.g. 10 GB, 20 GB, 50 GB).
+   * Streams upcoming 4 MB parts ahead of currentTime into the server LRU PartCache & browser HTTP cache
+   * with ZERO JS RAM accumulation.
+   */
+  function startSlidingWindowPrefetch(media, totalBytes) {
+    stopBackgroundDownload();
+    state.bgDownloadingMediaId = media.id;
+    const ac = new AbortController();
+    state.bgAbortController = ac;
+    const streamUrl = appendTokenToUrl(media.streamUrl);
+    const PART_SIZE = 4 * 1024 * 1024;
+    const prefetchedParts = new Set();
+    let prefetchBusy = false;
+
+    const updateBadge = (aheadMb) => {
+      if (!dom.bgDownloadBadge) return;
+      const sizeStr = totalBytes > 0 ? ` (${formatBytes(totalBytes)})` : '';
+      dom.bgDownloadBadge.textContent = `Flux par parties : +${aheadMb} Mo d'avance${sizeStr}`;
+      dom.bgDownloadBadge.classList.remove('done', 'hidden');
+    };
+    updateBadge(4);
+
+    const tick = async () => {
+      if (prefetchBusy || ac.signal.aborted || !state.activeMedia || state.activeMedia.id !== media.id) return;
+      const dur = Number.isFinite(dom.video.duration) && dom.video.duration > 0 ? dom.video.duration : 0;
+      const ratio = dur > 0 ? Math.max(0, Math.min(0.999, (dom.video.currentTime || 0) / dur)) : 0;
+      const approxByte = totalBytes > 0 ? Math.floor(ratio * totalBytes) : 0;
+      const curPart = Math.floor(approxByte / PART_SIZE);
+
+      // Keep the next 3 parts (+12 MB) warm ahead of current playback position
+      const targets = [curPart + 1, curPart + 2, curPart + 3];
+      for (const pIdx of targets) {
+        if (ac.signal.aborted || !state.activeMedia || state.activeMedia.id !== media.id) return;
+        if (prefetchedParts.has(pIdx)) continue;
+        const start = pIdx * PART_SIZE;
+        if (totalBytes > 0 && start >= totalBytes) continue;
+        const end = totalBytes > 0 ? Math.min(start + PART_SIZE - 1, totalBytes - 1) : start + PART_SIZE - 1;
+
+        prefetchBusy = true;
+        try {
+          const resp = await fetch(streamUrl, {
+            headers: { Range: `bytes=${start}-${end}` },
+            signal: ac.signal,
+          });
+          if (resp.ok || resp.status === 206) {
+            if (resp.body && typeof resp.body.getReader === 'function') {
+              const reader = resp.body.getReader();
+              while (true) {
+                const { done } = await reader.read();
+                if (done || ac.signal.aborted) break;
+              }
+            }
+            prefetchedParts.add(pIdx);
+            // Bound Set size for long movies
+            if (prefetchedParts.size > 200) {
+              const oldest = prefetchedParts.values().next().value;
+              prefetchedParts.delete(oldest);
+            }
+          }
+        } catch (err) {
+          if (err && err.name === 'AbortError') return;
+        } finally {
+          prefetchBusy = false;
+        }
+      }
+
+      const aheadCount = [curPart + 1, curPart + 2, curPart + 3].filter((idx) => prefetchedParts.has(idx)).length;
+      if (aheadCount > 0) updateBadge(aheadCount * 4);
+    };
+
+    state.prefetchTimer = setInterval(tick, 2500);
+    setTimeout(tick, 800);
   }
 
   function swapToCachedBlobIfReady(mediaId) {
@@ -1385,10 +1497,12 @@
     state.bgAbortController = ac;
 
     const isMobile = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
-    const MAX_BLOB_BYTES = isMobile ? 700 * 1024 * 1024 : 1500 * 1024 * 1024;
+    const MAX_BLOB_BYTES = isMobile ? 500 * 1024 * 1024 : 1000 * 1024 * 1024;
     const knownSize = Number(media.size) || 0;
     if (knownSize > MAX_BLOB_BYTES) {
-      state.bgDownloadingMediaId = null;
+      // Very large movie (> 500 MB mobile / > 1 GB PC, including 10 GB+):
+      // use sliding-window 4 MB part prefetch (0 MB RAM growth!).
+      startSlidingWindowPrefetch(media, knownSize);
       return;
     }
 
@@ -1423,9 +1537,8 @@
         if (err && err.name === 'AbortError') return;
       }
 
-      if (headSize > MAX_BLOB_BYTES) {
-        if (dom.bgDownloadBadge) dom.bgDownloadBadge.classList.add('hidden');
-        state.bgDownloadingMediaId = null;
+      if (headSize > MAX_BLOB_BYTES || headSize === 0) {
+        startSlidingWindowPrefetch(media, headSize);
         return;
       }
 
@@ -1436,7 +1549,8 @@
         const mimeType = (!headType || headType === 'application/octet-stream')
           ? (media.mimeType || 'video/mp4')
           : headType;
-        blob = await downloadInParallelRanges(streamUrl, headSize, mimeType, media, ac, startedAt, showBgProgress);
+        // 2 gentle background lanes so active playback NEVER gets starved!
+        blob = await downloadInParallelRanges(streamUrl, headSize, mimeType, media, ac, startedAt, showBgProgress, 2);
         finalSize = blob.size;
       } else {
         const resp = await fetch(streamUrl, { signal: ac.signal });
@@ -1581,11 +1695,15 @@
       dom.preloadSelfStats.textContent =
         `1re minute : ${bufSec}s / ${targetSec}s (${pct}%, reste ${100 - pct}%) · ETA ${etaSec !== null ? formatEta(etaSec) : '--:--'} · Reste du film en arrière-plan`;
 
-      const stalledLongEnough = dom.video.readyState >= 3 && (now - lastChangeAt > 3500);
+      const stalledLongEnough = dom.video.readyState >= 3 && (now - lastChangeAt > 2500);
+      const hasFirstFrames = dom.video.readyState >= 2 && elapsedSec > 4;
+      const safetyCeiling = dom.video.readyState >= 1 && elapsedSec > 9;
       const ready = Boolean(
         (rawBuf >= targetSec - 0.5 && dom.video.readyState >= 2) ||
-        (dom.video.readyState === 4 && rawBuf >= Math.min(15, targetSec)) ||
-        stalledLongEnough
+        (dom.video.readyState === 4 && rawBuf >= Math.min(12, targetSec)) ||
+        stalledLongEnough ||
+        hasFirstFrames ||
+        safetyCeiling
       );
 
       if (now - lastEmitAt > 320 || ready) {
@@ -1860,7 +1978,38 @@
   }
 
   dom.forceStartBtn.addEventListener('click', () => {
-    emitPlaybackAction('forceStart', { position: 0 });
+    unlockAudio();
+    const media = state.activeMedia;
+    const wasLate = state.preloadIsLateJoiner;
+    stopPreloadMonitor();
+    state.isDownloadingFull = false;
+    state.preloadIsLateJoiner = false;
+    dom.preloadOverlay.classList.add('hidden');
+
+    if (media && !dom.video.getAttribute('src')) {
+      const cached = state.blobCache.get(media.id);
+      dom.video.setAttribute('src', (cached && cached.blobUrl) || appendTokenToUrl(media.streamUrl));
+      dom.video.load();
+      attachSubtitleTrack(media, false);
+    }
+
+    if (wasLate) {
+      applyRemoteState(state.playback, Date.now() + state.clockOffset, { forceSeek: true });
+      const p = dom.video.play();
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+      return;
+    }
+
+    emitPlaybackAction('forceStart', { position: dom.video.currentTime || 0 });
+    const p = dom.video.play();
+    if (p && typeof p.catch === 'function') {
+      p.catch((err) => {
+        if (err && err.name === 'NotAllowedError') {
+          dom.unlockText.textContent = `Appuyer ici pour lancer avec le son (${formatTime(dom.video.currentTime || 0)})`;
+          dom.unlockOverlay.classList.remove('hidden');
+        }
+      });
+    }
   });
 
   dom.openMediaBarBtn.addEventListener('click', () => openMediaModal());
@@ -2137,12 +2286,58 @@
     emitPlaybackAction('rate', { playbackRate: rate });
   });
 
+  function autoRecoverPlayback(reason) {
+    if (!state.activeMedia || state.recoverAttempts >= 3) return;
+    if (state.blobUrl && dom.video.getAttribute('src') === state.blobUrl) return;
+    state.recoverAttempts += 1;
+    const targetPos = getExpectedPosition(state.playback);
+    const baseSrc = appendTokenToUrl(state.activeMedia.streamUrl);
+    const sep = baseSrc.includes('?') ? '&' : '?';
+    const freshSrc = `${baseSrc}${sep}_r=${Date.now()}`;
+
+    showSyncToast(`Reprise automatique du flux à ${formatTime(targetPos)}…`, 2800);
+    setRemoteGuard(900);
+    dom.video.pause();
+    dom.video.setAttribute('src', freshSrc);
+    dom.video.load();
+    attachSubtitleTrack(state.activeMedia, false);
+
+    const onReady = () => {
+      dom.video.removeEventListener('loadedmetadata', onReady);
+      try {
+        dom.video.currentTime = Number.isFinite(dom.video.duration)
+          ? Math.min(Math.max(0, targetPos), dom.video.duration)
+          : Math.max(0, targetPos);
+      } catch {
+        // ignore
+      }
+      if (state.playback.isPlaying) {
+        if (!state.userMuted) {
+          dom.video.muted = false;
+          if (dom.video.volume === 0) dom.video.volume = 1;
+        }
+        const p = dom.video.play();
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+      }
+    };
+    dom.video.addEventListener('loadedmetadata', onReady, { once: true });
+    console.warn('Auto-recover triggered:', reason, 'attempt', state.recoverAttempts);
+  }
+
   dom.video.addEventListener('waiting', () => {
     if (state.activeMedia && state.pendingBlobSwapMediaId === state.activeMedia.id) {
       swapToCachedBlobIfReady(state.activeMedia.id);
       return;
     }
     dom.bufferingOverlay.classList.remove('hidden');
+    if (state.stallTimer) clearTimeout(state.stallTimer);
+    if (state.activeMedia && state.playback.isPlaying) {
+      state.stallTimer = setTimeout(() => {
+        if (state.activeMedia && state.playback.isPlaying && dom.video.readyState < 3) {
+          autoRecoverPlayback('stall>10s');
+        }
+      }, 10000);
+    }
     if (!state.isBufferingLocal && state.activeMedia && !dom.video.paused) {
       state.isBufferingLocal = true;
       state.socket?.emit('player:buffering', { buffering: true });
@@ -2151,6 +2346,9 @@
 
   dom.video.addEventListener('playing', () => {
     dom.bufferingOverlay.classList.add('hidden');
+    if (state.stallTimer) { clearTimeout(state.stallTimer); state.stallTimer = null; }
+    if (state.recoverTimer) clearTimeout(state.recoverTimer);
+    state.recoverTimer = setTimeout(() => { state.recoverAttempts = 0; }, 5000);
     scheduleAudioTrackCheck();
     if (state.isBufferingLocal) {
       state.isBufferingLocal = false;
@@ -2169,7 +2367,11 @@
   dom.video.addEventListener('error', () => {
     dom.bufferingOverlay.classList.add('hidden');
     if (state.activeMedia) {
-      showSyncToast('Erreur de lecture vidéo. Vérifiez le format MP4 ou le partage Drive.', 4500);
+      if (state.recoverAttempts < 3 && !state.playback.waitingForAllReady) {
+        autoRecoverPlayback('video-error');
+      } else {
+        showSyncToast('Erreur de lecture vidéo. Vérifiez le format ou le partage Drive.', 4500);
+      }
     }
   });
 

@@ -17,9 +17,67 @@ const __dirname = path.dirname(__filename);
 // Exported Helpers (also used by E2E tests)
 // ---------------------------------------------------------------------------
 
-const VIDEO_EXT_REGEX = /\.(mp4|m4v|mov|webm|mkv)$/i;
-const ALLOWED_VIDEO_EXTS = new Set(['.mp4', '.m4v', '.mov', '.webm', '.mkv']);
+const VIDEO_EXT_REGEX = /\.(mp4|m4v|mov|webm|mkv|avi|ogv|ogg|ts|m2ts|flv|wmv|3gp|mpeg|mpg)$/i;
+const ALLOWED_VIDEO_EXTS = new Set([
+  '.mp4', '.m4v', '.mov', '.webm', '.mkv', '.avi', '.ogv', '.ogg',
+  '.ts', '.m2ts', '.flv', '.wmv', '.3gp', '.mpeg', '.mpg',
+]);
 const USER_COLORS = ['#111111', '#555555'];
+
+/**
+ * Bounded LRU shared part cache (strict RAM ceiling, in-flight deduplication).
+ * Safe on 512 MB free containers even when streaming 20+ GB movies.
+ */
+class PartCache {
+  constructor(maxParts = 16) {
+    this.maxParts = Math.max(1, maxParts);
+    this.cache = new Map(); // key -> Buffer
+    this.inFlight = new Map(); // key -> Promise<Buffer>
+  }
+
+  get(key) {
+    if (!this.cache.has(key)) return null;
+    const val = this.cache.get(key);
+    // Refresh LRU position
+    this.cache.delete(key);
+    this.cache.set(key, val);
+    return val;
+  }
+
+  set(key, buffer) {
+    if (!Buffer.isBuffer(buffer) || buffer.length === 0) return;
+    if (this.cache.has(key)) this.cache.delete(key);
+    this.cache.set(key, buffer);
+    while (this.cache.size > this.maxParts) {
+      const oldestKey = this.cache.keys().next().value;
+      this.cache.delete(oldestKey);
+    }
+  }
+
+  async getOrFetch(key, fetcher) {
+    const cached = this.get(key);
+    if (cached) return cached;
+    if (this.inFlight.has(key)) return this.inFlight.get(key);
+
+    const promise = (async () => {
+      try {
+        const buf = await fetcher();
+        if (buf && buf.length > 0) this.set(key, buf);
+        return buf;
+      } finally {
+        this.inFlight.delete(key);
+      }
+    })();
+
+    this.inFlight.set(key, promise);
+    return promise;
+  }
+
+  prefetch(key, fetcher) {
+    if (this.cache.has(key) || this.inFlight.has(key)) return;
+    this.getOrFetch(key, fetcher).catch(() => {});
+  }
+}
 
 /**
  * Extract a Google Drive file ID from common URL formats or a raw ID.
@@ -244,6 +302,16 @@ function getMimeByExtension(ext) {
     '.mov': 'video/quicktime',
     '.webm': 'video/webm',
     '.mkv': 'video/x-matroska',
+    '.avi': 'video/x-msvideo',
+    '.ogv': 'video/ogg',
+    '.ogg': 'video/ogg',
+    '.ts': 'video/mp2t',
+    '.m2ts': 'video/mp2t',
+    '.flv': 'video/x-flv',
+    '.wmv': 'video/x-ms-wmv',
+    '.3gp': 'video/3gpp',
+    '.mpeg': 'video/mpeg',
+    '.mpg': 'video/mpeg',
   };
   return map[String(ext || '').toLowerCase()] || 'video/mp4';
 }
@@ -458,9 +526,11 @@ export function createCineDuoApp(options = {}) {
   const SESSION_SECRET = String(
     options.sessionSecret ?? process.env.SESSION_SECRET ?? crypto.randomBytes(32).toString('hex')
   );
-  const MAX_UPLOAD_GB = Number(options.maxUploadGb ?? process.env.MAX_UPLOAD_GB ?? 20);
+  const MAX_UPLOAD_GB = Number(options.maxUploadGb ?? process.env.MAX_UPLOAD_GB ?? 50);
   const MAX_UPLOAD_BYTES = Math.max(1, MAX_UPLOAD_GB) * 1024 * 1024 * 1024;
-  const STREAM_CHUNK_BYTES = Number(options.streamChunkBytes ?? process.env.STREAM_CHUNK_BYTES ?? 8 * 1024 * 1024);
+  const PART_SIZE = 4 * 1024 * 1024; // 4 MB aligned parts
+  const STREAM_CHUNK_BYTES = Number(options.streamChunkBytes ?? process.env.STREAM_CHUNK_BYTES ?? PART_SIZE);
+  const partCache = new PartCache(16); // max 16 * 4 MB = 64 MB RAM ceiling
   const UPLOAD_DIR = path.resolve(options.uploadDir ?? process.env.UPLOAD_DIR ?? path.join(__dirname, 'uploads'));
   const SUBTITLES_DIR = path.join(UPLOAD_DIR, 'subtitles');
   const ROOMS_FILE = path.join(UPLOAD_DIR, 'rooms.json');
@@ -1404,7 +1474,8 @@ export function createCineDuoApp(options = {}) {
       fileReceived = true;
       originalName = info.filename || 'video.mp4';
       const rawExt = path.extname(originalName).toLowerCase();
-      const ext = ALLOWED_VIDEO_EXTS.has(rawExt) ? rawExt : '.mp4';
+      const safeExt = /^\.[a-z0-9]{1,8}$/.test(rawExt) ? rawExt : '.mp4';
+      const ext = ALLOWED_VIDEO_EXTS.has(safeExt) ? safeExt : safeExt;
       fileMime = getMimeByExtension(ext);
       targetFilename = `${itemId}${ext}`;
       targetPath = path.join(UPLOAD_DIR, targetFilename);
@@ -1902,10 +1973,101 @@ export function createCineDuoApp(options = {}) {
     }
   });
 
+  async function fetchDrivePartBuffer(driveId, partStart, partEnd) {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), 15000);
+      try {
+        const resp = await openDriveStream(driveId, `bytes=${partStart}-${partEnd}`, ac.signal);
+        if (!resp.ok && resp.status !== 206) {
+          try { await resp.body?.cancel(); } catch { /* ignore */ }
+          driveCache.delete(driveId);
+          if (attempt === 1) throw new Error(`HTTP ${resp.status}`);
+          continue;
+        }
+        const ab = await resp.arrayBuffer();
+        const buf = Buffer.from(ab);
+        if (buf.length === 0) {
+          driveCache.delete(driveId);
+          if (attempt === 1) throw new Error('Empty Drive part');
+          continue;
+        }
+        // Cache total length if discovered
+        const cr = resp.headers.get('content-range');
+        const cached = driveCache.get(driveId);
+        if (cr && cached && !cached.contentLength) {
+          const m = cr.match(/\/(\d+)$/);
+          if (m) cached.contentLength = Number(m[1]);
+        }
+        return buf;
+      } catch (err) {
+        if (attempt === 1) throw err;
+        driveCache.delete(driveId);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    throw new Error('Failed to fetch Drive part');
+  }
+
   app.get('/api/stream/drive/:driveId', requireAuth, async (req, res) => {
     const driveId = req.params.driveId;
     if (!/^[a-zA-Z0-9_-]{15,80}$/.test(driveId)) {
       return res.status(400).json({ error: 'INVALID_DRIVE_ID' });
+    }
+
+    // Fast path: serve single-part ranges (and open-ended bytes=start-) from shared 64 MB LRU PartCache
+    // and silently prefetch the next 2 parts (+8 MB ahead) for zero-stall playback on 10 GB+ movies.
+    const rangeHeader = req.headers.range;
+    if (rangeHeader) {
+      const m = String(rangeHeader).match(/^bytes=(\d+)-(\d*)$/);
+      if (m) {
+        const start = Number(m[1]);
+        const cachedMeta = driveCache.get(driveId);
+        const totalSize = cachedMeta?.contentLength || null;
+        const partIdx = Math.floor(start / PART_SIZE);
+        const partStart = partIdx * PART_SIZE;
+        const partEnd = totalSize ? Math.min(partStart + PART_SIZE - 1, totalSize - 1) : partStart + PART_SIZE - 1;
+        const requestedEnd = m[2] === '' ? partEnd : Math.min(Number(m[2]), totalSize ? totalSize - 1 : Number(m[2]));
+
+        if (Number.isFinite(start) && Number.isFinite(requestedEnd) && requestedEnd >= start && requestedEnd <= partEnd && (!totalSize || start < totalSize)) {
+          try {
+            const key = `drv:${driveId}:${partIdx}`;
+            const partBuf = await partCache.getOrFetch(key, () => fetchDrivePartBuffer(driveId, partStart, partEnd));
+            const actualTotal = driveCache.get(driveId)?.contentLength || totalSize;
+            const sliceStart = Math.max(0, start - partStart);
+            const sliceEnd = Math.min(partBuf.length - 1, requestedEnd - partStart);
+            if (sliceEnd >= sliceStart) {
+              const slice = partBuf.subarray(sliceStart, sliceEnd + 1);
+              const outEnd = start + slice.length - 1;
+              const contentType = driveCache.get(driveId)?.contentType || 'video/mp4';
+
+              res.status(206);
+              res.setHeader('Content-Type', contentType);
+              res.setHeader('Accept-Ranges', 'bytes');
+              res.setHeader('Cache-Control', 'private, max-age=3600');
+              res.setHeader('Content-Length', slice.length);
+              res.setHeader('Content-Range', `bytes ${start}-${outEnd}/${actualTotal || '*'}`);
+              res.end(slice);
+
+              // Background prefetch next 2 parts (+8 MB ahead)
+              if (!actualTotal || (partIdx + 1) * PART_SIZE < actualTotal) {
+                const n1Start = (partIdx + 1) * PART_SIZE;
+                const n1End = actualTotal ? Math.min(n1Start + PART_SIZE - 1, actualTotal - 1) : n1Start + PART_SIZE - 1;
+                partCache.prefetch(`drv:${driveId}:${partIdx + 1}`, () => fetchDrivePartBuffer(driveId, n1Start, n1End));
+              }
+              if (actualTotal && (partIdx + 2) * PART_SIZE < actualTotal) {
+                const n2Start = (partIdx + 2) * PART_SIZE;
+                const n2End = Math.min(n2Start + PART_SIZE - 1, actualTotal - 1);
+                partCache.prefetch(`drv:${driveId}:${partIdx + 2}`, () => fetchDrivePartBuffer(driveId, n2Start, n2End));
+              }
+              return;
+            }
+          } catch {
+            // Fall through cleanly to direct stream proxy below
+          }
+        }
+      }
     }
 
     const ac = new AbortController();
@@ -1914,7 +2076,14 @@ export function createCineDuoApp(options = {}) {
     });
 
     try {
-      const upstream = await openDriveStream(driveId, capOpenEndedRange(req.headers.range), ac.signal);
+      let upstream = await openDriveStream(driveId, capOpenEndedRange(rangeHeader), ac.signal);
+      // One automatic retry with evicted cache on transient upstream failure (e.g. expired Drive token mid-movie)
+      if (!upstream.ok && upstream.status !== 206 && upstream.status !== 403 && upstream.status !== 404) {
+        try { await upstream.body?.cancel(); } catch { /* ignore */ }
+        driveCache.delete(driveId);
+        upstream = await openDriveStream(driveId, capOpenEndedRange(rangeHeader), ac.signal);
+      }
+
       if (!upstream.ok && upstream.status !== 206) {
         try {
           await upstream.body?.cancel();
@@ -2354,7 +2523,7 @@ export function createCineDuoApp(options = {}) {
         playbackState: { ...ps, livePosition: getComputedPosition(room) },
         serverNow: now,
         actor,
-        actionType: type === 'forceStart' ? 'play' : type,
+        actionType: type,
       });
       if (type === 'play' || type === 'pause' || type === 'seek' || type === 'forceStart') {
         broadcastLobbyUpdate();

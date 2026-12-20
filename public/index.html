@@ -193,7 +193,7 @@
                 <label class="threshold-label">
                   Attendre :
                   <select id="preloadThresholdSelect" class="ctrl-select" aria-label="Mode de chargement">
-                    <option value="1min" selected>1 min (rapide + arrière-plan)</option>
+                    <option value="1min" selected>1 min (rapide + parties en arrière-plan)</option>
                     <option value="100">100% (complet)</option>
                     <option value="50">50%</option>
                     <option value="25">25%</option>
@@ -370,8 +370,8 @@
       <div id="tab-upload" class="tab-panel">
         <div id="dropZone" class="drop-zone">
           <p class="drop-title">Glissez un ou plusieurs fichiers vidéo ici</p>
-          <p class="muted-text">MP4, M4V, MOV, WEBM, MKV (jusqu'à 20 Go par fichier)</p>
-          <input id="fileInput" type="file" accept=".mp4,.m4v,.mov,.webm,.mkv,video/*" multiple class="hidden" />
+          <p class="muted-text">Tous formats vidéo (MP4, MKV, MOV, WEBM, AVI… — même &gt; 10 Go)</p>
+          <input id="fileInput" type="file" accept="video/*,.mp4,.m4v,.mov,.webm,.mkv,.avi,.ts,.m2ts,.ogv,.flv,.wmv,.3gp" multiple class="hidden" />
           <button id="pickFileBtn" type="button" class="btn btn-dark" style="margin-top: 10px;">Choisir des fichiers</button>
         </div>
 
