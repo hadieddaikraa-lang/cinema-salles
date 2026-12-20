@@ -53,6 +53,15 @@
     preloadLastChangeAt: 0,
     preloadSentKey: '',
     preloadReadySent: false,
+    blobUrl: null,
+    downloadedMediaId: null,
+    downloadAbortController: null,
+    isDownloadingFull: false,
+    preloadIsLateJoiner: false,
+    audioUnlocked: false,
+    audioCtx: null,
+    userMuted: false,
+    audioCheckTimer: null,
     chatOpen: window.innerWidth >= 1024,
     unreadCount: 0,
     subtitlesEnabled: false,
@@ -119,7 +128,12 @@
     emptyState: $('emptyState'),
     emptyAddBtn: $('emptyAddBtn'),
     preloadOverlay: $('preloadOverlay'),
+    preloadTitle: $('preloadTitle'),
+    preloadSub: $('preloadSub'),
+    preloadSelfStats: $('preloadSelfStats'),
     preloadUsersList: $('preloadUsersList'),
+    unlockAudioBtn: $('unlockAudioBtn'),
+    audioUnlockedBadge: $('audioUnlockedBadge'),
     forceStartBtn: $('forceStartBtn'),
     unlockOverlay: $('unlockOverlay'),
     unlockText: $('unlockText'),
@@ -128,6 +142,7 @@
     stageMovieSource: $('stageMovieSource'),
     stageMovieTitle: $('stageMovieTitle'),
     stageMovieStatus: $('stageMovieStatus'),
+    audioWarningBadge: $('audioWarningBadge'),
     quickPlaylistSelect: $('quickPlaylistSelect'),
     openMediaBarBtn: $('openMediaBarBtn'),
     bufferedBar: $('bufferedBar'),
@@ -445,6 +460,7 @@
     const name = getUserNameOrError();
     if (!name) return;
 
+    unlockAudio();
     hideNotice(dom.lobbyError);
 
     try {
@@ -551,7 +567,9 @@
     state.selectedFolderId = null;
     state.pendingLiveSync = false;
     stopPreloadMonitor();
+    cleanupCurrentDownloadAndBlob();
     dom.preloadOverlay.classList.add('hidden');
+    clearAudioWarning();
     dom.video.pause();
     dom.video.removeAttribute('src');
     dom.video.load();
@@ -642,21 +660,13 @@
       updateBufferSyncButton();
 
       const active = data.activeMedia || null;
-      loadMediaSource(active, false);
+      loadMediaSource(active, false, { deferAttach: Boolean(active) });
       if (active) {
         if (state.playback.waitingForAllReady) {
-          startPreloadMonitor(active.id);
+          startFullFilmPreload(active, { isLateJoiner: false });
         } else {
-          state.pendingLiveSync = true;
-          const livePos = typeof state.playback.livePosition === 'number'
-            ? state.playback.livePosition
-            : getExpectedPosition(state.playback);
-          setTimeout(() => {
-            applyRemoteState(state.playback, data.serverNow, { forceSeek: true, silent: true });
-          }, 200);
-          if (livePos > 1) {
-            showSyncToast(`Synchronisé avec la salle à ${formatTime(livePos)}`, 3200);
-          }
+          // Late joiner MUST finish loading their own copy first, then jump straight to live position
+          startFullFilmPreload(active, { isLateJoiner: true });
         }
       }
       updateMovieInfoBar();
@@ -667,7 +677,7 @@
     socket.on('room:users', (data) => {
       state.users = data.users || [];
       renderPresence();
-      if (state.playback.waitingForAllReady) {
+      if (!dom.preloadOverlay.classList.contains('hidden')) {
         renderPreloadUsers();
       }
     });
@@ -694,14 +704,15 @@
         return;
       }
 
-      loadMediaSource(data.activeMedia || null, true);
+      loadMediaSource(data.activeMedia || null, true, { deferAttach: Boolean(data.activeMedia) });
       if (data.activeMedia) {
-        startPreloadMonitor(data.activeMedia.id);
+        startFullFilmPreload(data.activeMedia, { isLateJoiner: false });
         if (data.actor) {
-          showSyncToast(`${data.actor} a lancé : ${data.activeMedia.title} (préchargement 1 min…)`, 3400);
+          showSyncToast(`${data.actor} a lancé : ${data.activeMedia.title} (chargement pour tous…)`, 3400);
         }
       } else {
         stopPreloadMonitor();
+        cleanupCurrentDownloadAndBlob();
         dom.preloadOverlay.classList.add('hidden');
       }
       updateMovieInfoBar();
@@ -716,14 +727,25 @@
       const actor = data.actor || 'Partenaire';
       const actionType = data.actionType;
 
+      // If this client is still downloading the film (late joiner or initial load),
+      // do NOT interrupt its download — it will jump straight to live position upon reaching 100%.
+      if (state.isDownloadingFull && actionType !== 'allReadyStart') {
+        if (actionType === 'play' || actionType === 'pause' || actionType === 'seek') {
+          updatePreloadHeaderCopy();
+        }
+        return;
+      }
+
       if (actionType === 'allReadyStart') {
         stopPreloadMonitor();
         dom.preloadOverlay.classList.add('hidden');
         showSyncToast('Tout le monde est prêt — lecture lancée !', 3000);
       } else if (state.playback.waitingForAllReady && state.activeMedia) {
-        startPreloadMonitor(state.activeMedia.id);
+        if (!state.isDownloadingFull && state.downloadedMediaId !== state.activeMedia.id) {
+          startFullFilmPreload(state.activeMedia, { isLateJoiner: false });
+        }
         return;
-      } else {
+      } else if (!state.preloadIsLateJoiner) {
         stopPreloadMonitor();
         dom.preloadOverlay.classList.add('hidden');
       }
@@ -790,27 +812,101 @@
   setInterval(() => {
     if (!dom.unlockOverlay.classList.contains('hidden') && state.activeMedia && state.playback.isPlaying) {
       const livePos = getExpectedPosition(state.playback);
-      dom.unlockText.textContent = `Film en cours à ${formatTime(livePos)} — Appuyer pour rejoindre les autres`;
+      dom.unlockText.textContent = `Appuyer ici pour lancer avec le son (${formatTime(livePos)})`;
+    }
+    if (state.preloadIsLateJoiner && !dom.preloadOverlay.classList.contains('hidden')) {
+      updatePreloadHeaderCopy();
     }
     updateMovieInfoBar();
   }, 1000);
 
   // -------------------------------------------------------------------------
-  // First-Minute Preload & Everyone-Ready Engine
+  // Audio Unlock & Diagnostics (ensures sound works across PC / iPad / iPhone)
   // -------------------------------------------------------------------------
-  function getBufferedAheadSec(video) {
-    const t = video.currentTime || 0;
-    const buf = video.buffered;
-    if (!buf || buf.length === 0) return 0;
-    for (let i = 0; i < buf.length; i += 1) {
-      if (buf.start(i) <= t + 0.5 && buf.end(i) >= t) {
-        return Math.max(0, buf.end(i) - t);
+  function unlockAudio() {
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (AudioCtx) {
+        if (!state.audioCtx) state.audioCtx = new AudioCtx();
+        if (state.audioCtx.state === 'suspended') {
+          state.audioCtx.resume().catch(() => {});
+        }
       }
+    } catch {
+      // ignore
     }
-    if (t < 1 && buf.start(0) < 2) {
-      return Math.max(0, buf.end(0) - buf.start(0));
+
+    if (!state.userMuted) {
+      dom.video.muted = false;
+      if (dom.video.volume === 0) {
+        dom.video.volume = 1;
+        dom.volumeSlider.value = '1';
+      }
+      dom.muteBtn.textContent = 'Son';
     }
-    return 0;
+
+    state.audioUnlocked = true;
+    if (dom.unlockAudioBtn) dom.unlockAudioBtn.classList.add('hidden');
+    if (dom.audioUnlockedBadge) dom.audioUnlockedBadge.classList.remove('hidden');
+  }
+
+  function clearAudioWarning() {
+    if (state.audioCheckTimer) {
+      clearTimeout(state.audioCheckTimer);
+      state.audioCheckTimer = null;
+    }
+    if (dom.audioWarningBadge) {
+      dom.audioWarningBadge.textContent = '';
+      dom.audioWarningBadge.classList.add('hidden');
+    }
+  }
+
+  function scheduleAudioTrackCheck() {
+    clearAudioWarning();
+    state.audioCheckTimer = setTimeout(() => {
+      if (!state.activeMedia || dom.video.paused || dom.video.muted || dom.video.volume === 0) return;
+      const noWebkitAudio = typeof dom.video.webkitAudioDecodedByteCount === 'number'
+        && dom.video.currentTime > 1.5
+        && dom.video.webkitAudioDecodedByteCount === 0;
+      const noMozAudio = dom.video.mozHasAudio === false;
+      const noAudioTracks = Boolean(dom.video.audioTracks && dom.video.audioTracks.length === 0);
+
+      if (noWebkitAudio || noMozAudio || noAudioTracks) {
+        dom.audioWarningBadge.textContent = 'Audio incompatible (utilisez un MP4 avec piste AAC)';
+        dom.audioWarningBadge.classList.remove('hidden');
+      }
+    }, 2800);
+  }
+
+  // -------------------------------------------------------------------------
+  // Full-Film Preload into Local Blob + Late-Joiner Catch-Up Engine
+  // -------------------------------------------------------------------------
+  function cleanupCurrentDownloadAndBlob() {
+    if (state.downloadAbortController) {
+      try { state.downloadAbortController.abort(); } catch { /* ignore */ }
+      state.downloadAbortController = null;
+    }
+    state.isDownloadingFull = false;
+    state.downloadedMediaId = null;
+    if (state.blobUrl) {
+      try { URL.revokeObjectURL(state.blobUrl); } catch { /* ignore */ }
+      state.blobUrl = null;
+    }
+  }
+
+  function updatePreloadHeaderCopy() {
+    if (state.preloadIsLateJoiner) {
+      const livePos = getExpectedPosition(state.playback);
+      dom.preloadTitle.textContent = 'Chargement du film avant de rejoindre la salle…';
+      dom.preloadSub.textContent = state.playback.isPlaying
+        ? `Les autres sont actuellement à ${formatTime(livePos)}. Dès que votre chargement atteint 100%, vous les rejoindrez automatiquement à ce point.`
+        : `La salle est en pause à ${formatTime(livePos)}. Dès que votre chargement atteint 100%, vous serez placé au même endroit.`;
+      dom.forceStartBtn.classList.add('hidden');
+    } else {
+      dom.preloadTitle.textContent = 'Chargement du film pour tout le monde…';
+      dom.preloadSub.textContent = 'Tout le monde charge le film avant de commencer. La lecture démarre ensuite ensemble sur Pause / Lecture.';
+      dom.forceStartBtn.classList.remove('hidden');
+    }
   }
 
   function renderPreloadUsers() {
@@ -821,10 +917,10 @@
 
     for (const u of connected) {
       const sameMedia = u.readyMediaId === activeId;
-      const target = sameMedia ? Math.max(1, Number(u.targetSec) || 60) : 60;
-      const buf = sameMedia ? Math.min(target, Math.max(0, Number(u.bufferedSec) || 0)) : 0;
       const ready = Boolean(sameMedia && u.isReady);
-      const pct = ready ? 100 : Math.min(100, Math.round((buf / target) * 100));
+      const pct = ready ? 100 : (sameMedia ? Math.min(99, Math.max(0, Number(u.preloadPct) || 0)) : 0);
+      const loaded = sameMedia ? Number(u.loadedBytes) || 0 : 0;
+      const total = sameMedia ? Number(u.totalBytes) || 0 : 0;
 
       const row = document.createElement('div');
       row.className = 'preload-user-row';
@@ -837,7 +933,13 @@
 
       const statusEl = document.createElement('span');
       statusEl.className = 'preload-user-status mono' + (ready ? ' ready' : '');
-      statusEl.textContent = ready ? 'Prêt' : `${buf}s / ${target}s (${pct}%)`;
+      if (ready) {
+        statusEl.textContent = '100% — Prêt';
+      } else if (total > 0) {
+        statusEl.textContent = `${pct}% (${formatBytes(loaded)} / ${formatBytes(total)})`;
+      } else {
+        statusEl.textContent = `${pct}%`;
+      }
 
       meta.appendChild(nameEl);
       meta.appendChild(statusEl);
@@ -862,73 +964,226 @@
       state.preloadTimer = null;
     }
     state.preloadMediaId = null;
+    state.preloadIsLateJoiner = false;
     state.preloadSentKey = '';
     state.preloadReadySent = false;
+    if (dom.preloadSelfStats) dom.preloadSelfStats.classList.add('hidden');
   }
 
-  function startPreloadMonitor(mediaId) {
-    if (!mediaId) return;
-    if (state.preloadTimer && state.preloadMediaId === mediaId) {
-      dom.preloadOverlay.classList.remove('hidden');
-      renderPreloadUsers();
+  function emitPreloadProgress(mediaId, percent, loadedBytes, totalBytes, ready) {
+    if (!state.socket || !state.socket.connected) return;
+    state.socket.emit('player:preload', {
+      mediaId,
+      percent: ready ? 100 : Math.max(0, Math.min(99, Math.round(percent))),
+      loadedBytes: Math.max(0, Math.round(loadedBytes || 0)),
+      totalBytes: Math.max(0, Math.round(totalBytes || 0)),
+      ready: Boolean(ready),
+    });
+  }
+
+  function finalizeLoadedMedia(media, isLateJoiner, loadedBytes, totalBytes) {
+    state.isDownloadingFull = false;
+    state.downloadedMediaId = media.id;
+    state.preloadReadySent = true;
+    dom.preloadSelfStats.textContent = totalBytes > 0
+      ? `Téléchargement terminé : ${formatBytes(loadedBytes)} / ${formatBytes(totalBytes)}`
+      : 'Vidéo prête en mémoire locale';
+    dom.preloadSelfStats.classList.remove('hidden');
+
+    if (!state.userMuted) {
+      dom.video.muted = false;
+      if (dom.video.volume === 0) dom.video.volume = 1;
+    }
+
+    emitPreloadProgress(media.id, 100, loadedBytes, totalBytes || loadedBytes, true);
+    renderPreloadUsers();
+
+    // Late joiner (or room already playing/paused past initial barrier): jump directly to everyone's live point
+    if (isLateJoiner || !state.playback.waitingForAllReady) {
+      stopPreloadMonitor();
+      dom.preloadOverlay.classList.add('hidden');
+      const livePos = getExpectedPosition(state.playback);
+      applyRemoteState(state.playback, Date.now() + state.clockOffset, { forceSeek: true });
+      showSyncToast(`Film chargé — synchronisé à ${formatTime(livePos)}`, 3200);
+    }
+  }
+
+  function fallbackToDirectStreaming(media, isLateJoiner) {
+    const streamUrl = appendTokenToUrl(media.streamUrl);
+    dom.preloadSelfStats.textContent = 'Fichier volumineux — passage en préchargement direct…';
+    dom.preloadSelfStats.classList.remove('hidden');
+
+    setRemoteGuard(600);
+    dom.video.pause();
+    dom.video.setAttribute('src', streamUrl);
+    dom.video.load();
+    attachSubtitleTrack(media, false);
+
+    let lastPct = 0;
+    let lastEmit = 0;
+    const stallStart = Date.now();
+    if (state.preloadTimer) clearInterval(state.preloadTimer);
+    state.preloadTimer = setInterval(() => {
+      if (!state.activeMedia || state.activeMedia.id !== media.id) {
+        stopPreloadMonitor();
+        return;
+      }
+      const dur = Number.isFinite(dom.video.duration) && dom.video.duration > 0 ? dom.video.duration : 0;
+      const buf = dom.video.buffered;
+      const endSec = (buf && buf.length > 0) ? buf.end(buf.length - 1) : 0;
+      const pct = dur > 0 ? Math.min(99, Math.round((endSec / dur) * 100)) : Math.min(95, lastPct + 10);
+      lastPct = Math.max(lastPct, pct);
+
+      const now = Date.now();
+      if (now - lastEmit > 400) {
+        lastEmit = now;
+        emitPreloadProgress(media.id, lastPct, 0, 0, false);
+        renderPreloadUsers();
+      }
+
+      const ready = dom.video.readyState >= 4 || (dom.video.readyState >= 3 && now - stallStart > 4000) || (dur > 0 && endSec >= dur - 1);
+      if (ready) {
+        clearInterval(state.preloadTimer);
+        state.preloadTimer = null;
+        finalizeLoadedMedia(media, isLateJoiner, 0, 0);
+      }
+    }, 450);
+  }
+
+  async function startFullFilmPreload(media, { isLateJoiner = false } = {}) {
+    if (!media || !media.id) return;
+    if (state.isDownloadingFull && state.preloadMediaId === media.id) return;
+
+    cleanupCurrentDownloadAndBlob();
+    stopPreloadMonitor();
+
+    state.preloadMediaId = media.id;
+    state.preloadIsLateJoiner = Boolean(isLateJoiner);
+    state.isDownloadingFull = true;
+
+    const ac = new AbortController();
+    state.downloadAbortController = ac;
+
+    setRemoteGuard(600);
+    dom.video.pause();
+    dom.unlockOverlay.classList.add('hidden');
+    clearAudioWarning();
+    updatePreloadHeaderCopy();
+    dom.preloadSelfStats.textContent = 'Connexion au flux vidéo…';
+    dom.preloadSelfStats.classList.remove('hidden');
+    dom.preloadOverlay.classList.remove('hidden');
+
+    emitPreloadProgress(media.id, 0, 0, Number(media.size) || 0, false);
+    renderPreloadUsers();
+
+    const isMobile = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
+    const MAX_BLOB_BYTES = isMobile ? 700 * 1024 * 1024 : 1500 * 1024 * 1024;
+    const knownSize = Number(media.size) || 0;
+
+    if (knownSize > MAX_BLOB_BYTES) {
+      fallbackToDirectStreaming(media, isLateJoiner);
       return;
     }
 
-    stopPreloadMonitor();
-    state.preloadMediaId = mediaId;
-    state.preloadLastBuf = -1;
-    state.preloadLastChangeAt = Date.now();
-    state.preloadSentKey = '';
-    state.preloadReadySent = false;
+    const streamUrl = appendTokenToUrl(media.streamUrl);
+    const startedAt = Date.now();
 
-    setRemoteGuard(500);
-    dom.video.pause();
-    dom.unlockOverlay.classList.add('hidden');
-    dom.preloadOverlay.classList.remove('hidden');
-    renderPreloadUsers();
-
-    const tick = () => {
-      if (!state.activeMedia || state.activeMedia.id !== mediaId || !state.playback.waitingForAllReady) {
-        stopPreloadMonitor();
-        dom.preloadOverlay.classList.add('hidden');
+    try {
+      const resp = await fetch(streamUrl, { signal: ac.signal });
+      if (!resp.ok || !resp.body) {
+        fallbackToDirectStreaming(media, isLateJoiner);
         return;
       }
 
-      const dur = Number.isFinite(dom.video.duration) && dom.video.duration > 0 ? dom.video.duration : 0;
-      const targetSec = dur > 0 ? Math.min(60, Math.max(2, Math.floor(dur * 0.9))) : 60;
-      const rawBuf = getBufferedAheadSec(dom.video);
-      const bufferedSec = Math.min(targetSec, Math.round(rawBuf));
-
-      if (rawBuf > state.preloadLastBuf + 0.25) {
-        state.preloadLastBuf = rawBuf;
-        state.preloadLastChangeAt = Date.now();
+      const contentLengthHeader = Number(resp.headers.get('content-length') || 0);
+      const totalBytes = contentLengthHeader || knownSize || 0;
+      if (totalBytes > MAX_BLOB_BYTES) {
+        ac.abort();
+        fallbackToDirectStreaming(media, isLateJoiner);
+        return;
       }
 
-      const stalledLongEnough = dom.video.readyState >= 3 && (Date.now() - state.preloadLastChangeAt > 3500);
-      const ready = Boolean(
-        state.preloadReadySent ||
-        (rawBuf >= targetSec - 0.5 && dom.video.readyState >= 2) ||
-        (dom.video.readyState === 4 && rawBuf >= Math.min(15, targetSec)) ||
-        stalledLongEnough
-      );
+      const rawType = (resp.headers.get('content-type') || '').split(';')[0].trim();
+      const mimeType = (!rawType || rawType === 'application/octet-stream')
+        ? (media.mimeType || 'video/mp4')
+        : rawType;
 
-      const sentKey = `${mediaId}:${bufferedSec}:${targetSec}:${ready ? 1 : 0}`;
-      if (sentKey !== state.preloadSentKey && state.socket && state.socket.connected) {
-        state.preloadSentKey = sentKey;
-        if (ready) state.preloadReadySent = true;
-        state.socket.emit('player:preload', {
-          mediaId,
-          bufferedSec: ready ? targetSec : bufferedSec,
-          targetSec,
-          ready,
-        });
+      const reader = resp.body.getReader();
+      let chunks = [];
+      let loadedBytes = 0;
+      let lastEmitAt = 0;
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          chunks.push(value);
+          loadedBytes += value.byteLength;
+          if (loadedBytes > MAX_BLOB_BYTES) {
+            chunks = null;
+            ac.abort();
+            fallbackToDirectStreaming(media, isLateJoiner);
+            return;
+          }
+
+          const now = Date.now();
+          if (now - lastEmitAt >= 320) {
+            lastEmitAt = now;
+            const elapsedSec = Math.max(0.2, (now - startedAt) / 1000);
+            const speedBps = loadedBytes / elapsedSec;
+            const pct = totalBytes > 0 ? Math.min(99, Math.round((loadedBytes / totalBytes) * 100)) : 50;
+            const etaSec = totalBytes > 0 && speedBps > 0 ? Math.max(0, totalBytes - loadedBytes) / speedBps : 0;
+
+            dom.preloadSelfStats.textContent = totalBytes > 0
+              ? `${formatBytes(loadedBytes)} / ${formatBytes(totalBytes)} · ${formatBytes(speedBps)}/s · ETA ${formatEta(etaSec)}`
+              : `${formatBytes(loadedBytes)} reçus · ${formatBytes(speedBps)}/s`;
+            emitPreloadProgress(media.id, pct, loadedBytes, totalBytes, false);
+            renderPreloadUsers();
+          }
+        }
       }
-      renderPreloadUsers();
-    };
 
-    tick();
-    state.preloadTimer = setInterval(tick, 400);
+      if (ac.signal.aborted || !state.activeMedia || state.activeMedia.id !== media.id) {
+        chunks = null;
+        return;
+      }
+
+      const blob = new Blob(chunks, { type: mimeType });
+      chunks = null;
+      state.blobUrl = URL.createObjectURL(blob);
+
+      setRemoteGuard(700);
+      dom.video.pause();
+      dom.video.setAttribute('src', state.blobUrl);
+      dom.video.load();
+      attachSubtitleTrack(media, false);
+
+      await new Promise((resolve) => {
+        if (dom.video.readyState >= 1) return resolve();
+        const done = () => {
+          dom.video.removeEventListener('loadedmetadata', done);
+          dom.video.removeEventListener('canplay', done);
+          dom.video.removeEventListener('error', done);
+          resolve();
+        };
+        dom.video.addEventListener('loadedmetadata', done, { once: true });
+        dom.video.addEventListener('canplay', done, { once: true });
+        dom.video.addEventListener('error', done, { once: true });
+        setTimeout(done, 4000);
+      });
+
+      finalizeLoadedMedia(media, isLateJoiner, loadedBytes, totalBytes || loadedBytes);
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      console.warn('Full-film fetch failed, falling back to direct stream:', err);
+      fallbackToDirectStreaming(media, isLateJoiner);
+    }
   }
+
+  dom.unlockAudioBtn.addEventListener('click', () => {
+    unlockAudio();
+    showSyncToast('Son activé', 1800);
+  });
 
   function updateMovieInfoBar() {
     if (!dom.stageMovieTitle) return;
@@ -946,7 +1201,9 @@
     dom.stageMovieSource.classList.remove('hidden');
 
     if (state.playback.waitingForAllReady) {
-      dom.stageMovieStatus.textContent = 'Préchargement première minute…';
+      dom.stageMovieStatus.textContent = 'Chargement du film…';
+    } else if (state.isDownloadingFull) {
+      dom.stageMovieStatus.textContent = 'Chargement avant synchronisation…';
     } else {
       const pos = dom.video.readyState >= 1 ? (dom.video.currentTime || 0) : getExpectedPosition(state.playback);
       dom.stageMovieStatus.textContent = state.playback.isPlaying
@@ -1025,11 +1282,13 @@
     }, 150);
   }
 
-  function loadMediaSource(media, resetTime) {
+  function loadMediaSource(media, resetTime, { deferAttach = false } = {}) {
     state.activeMedia = media;
     dom.unlockOverlay.classList.add('hidden');
+    clearAudioWarning();
 
     if (!media) {
+      cleanupCurrentDownloadAndBlob();
       dom.currentMovieTitle.textContent = 'Aucune vidéo chargée';
       dom.emptyState.classList.remove('hidden');
       clearSubtitleTracks();
@@ -1040,19 +1299,22 @@
       dom.video.load();
       renderLibrary();
       updatePlayPauseUi();
+      updateMovieInfoBar();
       return;
     }
 
     dom.currentMovieTitle.textContent = media.title;
     dom.emptyState.classList.add('hidden');
 
-    const newSrc = appendTokenToUrl(media.streamUrl);
-    if (dom.video.getAttribute('src') !== newSrc) {
-      setRemoteGuard(700);
-      dom.video.pause();
-      dom.video.setAttribute('src', newSrc);
-      dom.video.load();
-      if (resetTime) dom.video.currentTime = 0;
+    if (!deferAttach) {
+      const newSrc = appendTokenToUrl(media.streamUrl);
+      if (dom.video.getAttribute('src') !== newSrc) {
+        setRemoteGuard(700);
+        dom.video.pause();
+        dom.video.setAttribute('src', newSrc);
+        dom.video.load();
+        if (resetTime) dom.video.currentTime = 0;
+      }
     }
 
     attachSubtitleTrack(media, false);
@@ -1091,15 +1353,24 @@
     }
 
     if (playback.isPlaying) {
+      if (!state.userMuted) {
+        dom.video.muted = false;
+        if (dom.video.volume === 0) {
+          dom.video.volume = 1;
+          dom.volumeSlider.value = '1';
+        }
+        dom.muteBtn.textContent = 'Son';
+      }
       const p = dom.video.play();
       if (p && typeof p.catch === 'function') {
         p.then(() => {
           dom.unlockOverlay.classList.add('hidden');
           updatePlayPauseUi();
+          scheduleAudioTrackCheck();
         }).catch((err) => {
           if (err && err.name === 'NotAllowedError') {
-            const actor = playback.updatedBy || 'votre partenaire';
-            dom.unlockText.textContent = `Appuyer pour lancer et synchroniser avec ${actor}`;
+            const livePos = getExpectedPosition(playback);
+            dom.unlockText.textContent = `Appuyer ici pour lancer avec le son (${formatTime(livePos)})`;
             dom.unlockOverlay.classList.remove('hidden');
           } else if (!silent) {
             console.warn('video.play() error:', err);
@@ -1128,6 +1399,7 @@
 
   function togglePlayPause() {
     if (!state.activeMedia) return;
+    unlockAudio();
     showControlsTemporarily();
     if (dom.video.paused) {
       const p = dom.video.play();
@@ -1237,6 +1509,7 @@
 
   dom.video.addEventListener('playing', () => {
     dom.bufferingOverlay.classList.add('hidden');
+    scheduleAudioTrackCheck();
     if (state.isBufferingLocal) {
       state.isBufferingLocal = false;
       state.socket?.emit('player:buffering', { buffering: false });
@@ -1297,6 +1570,7 @@
   });
 
   dom.unlockOverlay.addEventListener('click', () => {
+    unlockAudio();
     dom.unlockOverlay.classList.add('hidden');
     applyRemoteState(state.playback, Date.now() + state.clockOffset, { forceSeek: true });
   });
@@ -1306,7 +1580,9 @@
   dom.fwd10Btn.addEventListener('click', () => seekRelative(10));
 
   dom.muteBtn.addEventListener('click', () => {
+    unlockAudio();
     dom.video.muted = !dom.video.muted;
+    state.userMuted = dom.video.muted;
     dom.muteBtn.textContent = dom.video.muted || dom.video.volume === 0 ? 'Muet' : 'Son';
   });
 
@@ -1314,6 +1590,7 @@
     const v = Number(dom.volumeSlider.value);
     dom.video.volume = v;
     dom.video.muted = v === 0;
+    state.userMuted = v === 0;
     dom.muteBtn.textContent = v === 0 ? 'Muet' : 'Son';
   });
 

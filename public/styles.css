@@ -710,6 +710,48 @@ select:focus {
   background: var(--green);
 }
 
+.preload-self-stats {
+  margin: 0 0 12px;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-alt);
+  font-size: 12px;
+  color: var(--ink);
+}
+
+.preload-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.preload-audio-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.audio-ok-badge {
+  border: 1px solid var(--green);
+  background: #f2fbf6;
+  color: var(--green);
+  padding: 4px 8px;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.audio-warn {
+  border: 1px solid var(--red);
+  background: var(--red-bg);
+  color: var(--red);
+  padding: 2px 6px;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
 .preload-actions {
   display: flex;
   justify-content: flex-end;

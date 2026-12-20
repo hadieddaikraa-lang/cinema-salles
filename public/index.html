@@ -172,13 +172,18 @@
             <button id="emptyAddBtn" type="button" class="btn btn-dark">Choisir ou envoyer un MP4</button>
           </div>
 
-          <!-- Prechargement premiere minute (tous prets) -->
+          <!-- Chargement complet du film (tous prets / retardataire) -->
           <div id="preloadOverlay" class="preload-overlay hidden">
             <div class="preload-box">
-              <p class="preload-title">Préchargement de la première minute…</p>
-              <p class="preload-sub">La lecture démarre automatiquement dès que tout le monde est prêt. Le reste du film charge ensuite pendant la lecture.</p>
+              <p id="preloadTitle" class="preload-title">Chargement du film avant démarrage…</p>
+              <p id="preloadSub" class="preload-sub">Tout le monde charge le film avant de commencer. La lecture démarre ensuite ensemble sur Pause / Lecture.</p>
+              <div id="preloadSelfStats" class="preload-self-stats mono hidden"></div>
               <div id="preloadUsersList" class="preload-users-list"></div>
-              <div class="preload-actions">
+              <div class="preload-footer">
+                <div class="preload-audio-group">
+                  <button id="unlockAudioBtn" type="button" class="btn btn-dark btn-sm">Activer le son</button>
+                  <span id="audioUnlockedBadge" class="audio-ok-badge hidden">Son activé</span>
+                </div>
                 <button id="forceStartBtn" type="button" class="btn btn-outline btn-sm">Lancer maintenant</button>
               </div>
             </div>
@@ -253,6 +258,7 @@
             <span id="stageMovieSource" class="source-tag mono hidden">MP4</span>
             <strong id="stageMovieTitle" class="stage-movie-title">Aucune vidéo chargée</strong>
             <span id="stageMovieStatus" class="stage-movie-status mono"></span>
+            <span id="audioWarningBadge" class="audio-warn hidden"></span>
           </div>
           <div class="movie-info-actions">
             <select id="quickPlaylistSelect" class="quick-playlist-select hidden" aria-label="Changer de vidéo"></select>
