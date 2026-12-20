@@ -35,13 +35,13 @@
 
       <div id="lobbyError" class="notice notice-error hidden" role="alert"></div>
 
-      <!-- SALLE SPECIALE (CODE 69, MOT DE PASSE REQUIS, TITRE EN ROUGE) -->
-      <section id="specialRoomCard" class="panel special-room-card">
+      <!-- SALLE SPECIALE (masquee par defaut, affichee seulement si activee cote serveur) -->
+      <section id="specialRoomCard" class="panel special-room-card hidden">
         <div class="room-row-head">
           <div>
-            <h2 id="specialRoomTitle" class="special-title">Le cinéma de Hadi et Ayat</h2>
+            <h2 id="specialRoomTitle" class="special-title"></h2>
             <p class="room-meta">
-              Code : <span class="mono">69</span> &nbsp;|&nbsp; Mot de passe requis &nbsp;|&nbsp; <span id="specialOccupancy">0/2</span>
+              Code : <span id="specialRoomCode" class="mono"></span> &nbsp;|&nbsp; Mot de passe requis &nbsp;|&nbsp; <span id="specialOccupancy">0/2</span>
             </p>
           </div>
           <span id="specialActiveMovie" class="active-movie-tag hidden"></span>
@@ -81,11 +81,11 @@
         </form>
       </section>
 
-      <!-- AUTRES SALLES OUVERTES (SANS MOT DE PASSE) -->
+      <!-- SALLES OUVERTES (SANS MOT DE PASSE) -->
       <section class="panel">
-        <h3 class="section-title">Autres salles ouvertes (sans mot de passe)</h3>
+        <h3 id="otherRoomsTitle" class="section-title">Salles ouvertes</h3>
         <div id="otherRoomsList" class="rooms-list">
-          <p class="muted-text">Aucune autre salle ouverte pour le moment.</p>
+          <p class="muted-text">Aucune salle ouverte pour le moment.</p>
         </div>
       </section>
 

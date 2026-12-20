@@ -70,8 +70,11 @@
     roomCounter: $('roomCounter'),
     nameInput: $('nameInput'),
     lobbyError: $('lobbyError'),
+    specialRoomCard: $('specialRoomCard'),
     specialRoomTitle: $('specialRoomTitle'),
+    specialRoomCode: $('specialRoomCode'),
     specialOccupancy: $('specialOccupancy'),
+    otherRoomsTitle: $('otherRoomsTitle'),
     specialActiveMovie: $('specialActiveMovie'),
     specialJoinForm: $('specialJoinForm'),
     specialPasswordInput: $('specialPasswordInput'),
@@ -309,11 +312,13 @@
       dom.createRoomHint.textContent = `Sans mot de passe. Jusqu'à ${state.maxRooms} salles simultanées, 2 personnes maximum par salle.`;
     }
 
-    // Special room 69
+    // Special room (only shown when enabled on server)
     const special = rooms.find((r) => r.isSpecial);
     if (special) {
+      dom.specialRoomCard.classList.remove('hidden');
       state.specialCode = special.code;
       dom.specialRoomTitle.textContent = special.name;
+      dom.specialRoomCode.textContent = special.code;
       dom.specialOccupancy.textContent = `${special.occupied}/${special.maxUsers}`;
       if (special.activeTitle) {
         dom.specialActiveMovie.textContent = special.activeTitle;
@@ -323,6 +328,10 @@
       }
       dom.specialJoinBtn.disabled = special.occupied >= special.maxUsers;
       dom.specialJoinBtn.textContent = special.occupied >= special.maxUsers ? 'Complet' : 'Entrer';
+      dom.otherRoomsTitle.textContent = 'Autres salles ouvertes (sans mot de passe)';
+    } else {
+      dom.specialRoomCard.classList.add('hidden');
+      dom.otherRoomsTitle.textContent = 'Salles ouvertes';
     }
 
     // Other passwordless rooms
@@ -332,7 +341,9 @@
     if (others.length === 0) {
       const p = document.createElement('p');
       p.className = 'room-list-empty';
-      p.textContent = 'Aucune autre salle ouverte pour le moment.';
+      p.textContent = special
+        ? 'Aucune autre salle ouverte pour le moment.'
+        : 'Aucune salle ouverte pour le moment.';
       dom.otherRoomsList.appendChild(p);
       return;
     }
@@ -441,9 +452,10 @@
 
   dom.joinCodeInput.addEventListener('input', () => {
     const code = dom.joinCodeInput.value.trim().toLowerCase();
-    const isSpecial = code === state.specialCode.toLowerCase();
-    dom.joinPasswordInput.classList.toggle('hidden', !isSpecial);
-    dom.joinPasswordInput.required = isSpecial;
+    const matched = state.lobbyRooms.find((r) => r.code.toLowerCase() === code);
+    const needsPassword = Boolean(matched && matched.hasPassword);
+    dom.joinPasswordInput.classList.toggle('hidden', !needsPassword);
+    dom.joinPasswordInput.required = needsPassword;
   });
 
   dom.joinByCodeForm.addEventListener('submit', (e) => {
