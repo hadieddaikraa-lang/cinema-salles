@@ -443,7 +443,7 @@ export async function listDriveFolderFiles(folderId, apiKey = '') {
 export function createCineDuoApp(options = {}) {
   const PORT = Number(options.port ?? process.env.PORT ?? 3000);
   const MAX_ROOMS = Number(options.maxRooms ?? process.env.MAX_ROOMS ?? 10);
-  const MAX_USERS_PER_ROOM = 2;
+  const MAX_USERS_SPECIAL_ROOM = 2;
 
   const ENABLE_SPECIAL_ROOM =
     String(options.enableSpecialRoom ?? process.env.ENABLE_SPECIAL_ROOM ?? 'false').trim().toLowerCase() === 'true';
@@ -672,7 +672,7 @@ export function createCineDuoApp(options = {}) {
       isSpecial: room.isSpecial,
       hasPassword: room.hasPassword,
       occupied: room.users.size,
-      maxUsers: MAX_USERS_PER_ROOM,
+      maxUsers: room.isSpecial ? MAX_USERS_SPECIAL_ROOM : null,
       hasMedia: Boolean(active),
       activeTitle: active ? active.title : null,
       mediaCount: room.library.length,
@@ -1158,7 +1158,7 @@ export function createCineDuoApp(options = {}) {
       });
     }
 
-    if (!room.users.has(clientId) && room.users.size >= MAX_USERS_PER_ROOM) {
+    if (room.isSpecial && !room.users.has(clientId) && room.users.size >= MAX_USERS_SPECIAL_ROOM) {
       return res.status(403).json({
         error: 'ROOM_FULL',
         message: 'Cette salle est complète (2/2 personnes connectées).',
@@ -2014,7 +2014,7 @@ export function createCineDuoApp(options = {}) {
       return next(new Error('ROOM_NOT_FOUND'));
     }
 
-    if (!room.users.has(payload.clientId) && room.users.size >= MAX_USERS_PER_ROOM) {
+    if (room.isSpecial && !room.users.has(payload.clientId) && room.users.size >= MAX_USERS_SPECIAL_ROOM) {
       return next(new Error('ROOM_FULL'));
     }
 
@@ -2258,7 +2258,7 @@ if (isMain) {
       console.log(`  Salle speciale : ${specialRoomName}`);
       console.log(`  Code / MDP     : ${specialRoomCode} / ${specialRoomPassword}`);
     }
-    console.log(`  Limite         : ${maxRooms} salles max (2 pers. par salle)`);
+    console.log(`  Limite         : ${maxRooms} salles max (illimite par salle)`);
     console.log('--------------------------------------------------------');
     console.log('');
   });
