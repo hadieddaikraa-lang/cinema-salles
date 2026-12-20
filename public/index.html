@@ -192,8 +192,9 @@
                 </div>
                 <label class="threshold-label">
                   Attendre :
-                  <select id="preloadThresholdSelect" class="ctrl-select" aria-label="Pourcentage à attendre">
-                    <option value="100" selected>100% (complet)</option>
+                  <select id="preloadThresholdSelect" class="ctrl-select" aria-label="Mode de chargement">
+                    <option value="1min" selected>1 min (rapide + arrière-plan)</option>
+                    <option value="100">100% (complet)</option>
                     <option value="50">50%</option>
                     <option value="25">25%</option>
                     <option value="10">10%</option>
@@ -273,6 +274,7 @@
             <span id="stageMovieSource" class="source-tag mono hidden">MP4</span>
             <strong id="stageMovieTitle" class="stage-movie-title">Aucune vidéo chargée</strong>
             <span id="stageMovieStatus" class="stage-movie-status mono"></span>
+            <span id="bgDownloadBadge" class="bg-dl-badge mono hidden"></span>
             <span id="audioWarningBadge" class="audio-warn hidden"></span>
           </div>
           <div class="movie-info-actions">

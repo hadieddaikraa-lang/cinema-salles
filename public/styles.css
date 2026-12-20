@@ -770,6 +770,22 @@ select:focus {
   font-weight: 700;
 }
 
+.bg-dl-badge {
+  border: 1px solid var(--ink);
+  background: var(--bg-alt);
+  color: var(--ink);
+  padding: 2px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.bg-dl-badge.done {
+  border-color: var(--green);
+  background: #f2fbf6;
+  color: var(--green);
+}
+
 .audio-warn {
   border: 1px solid var(--red);
   background: var(--red-bg);

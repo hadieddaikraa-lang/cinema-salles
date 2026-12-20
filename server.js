@@ -480,6 +480,7 @@ export function createCineDuoApp(options = {}) {
       mediaId,
       isPlaying: false,
       waitingForAllReady: false,
+      preloadMode: '1min',
       requiredPreloadPct: 100,
       preloadStartedAt: null,
       position: 0,
@@ -1017,9 +1018,13 @@ export function createCineDuoApp(options = {}) {
     if (connectedUsers.length === 0) return;
 
     const requiredPct = Number(ps.requiredPreloadPct) || 100;
-    const allReady = connectedUsers.every(
-      (u) => u.readyMediaId === ps.mediaId && (u.isReady || (Number(u.preloadPct) || 0) >= requiredPct)
-    );
+    const isOneMin = ps.preloadMode === '1min';
+    const allReady = connectedUsers.every((u) => {
+      if (u.readyMediaId !== ps.mediaId) return false;
+      return isOneMin
+        ? u.isReady === true
+        : (u.isReady || (Number(u.preloadPct) || 0) >= requiredPct);
+    });
     if (!allReady) return;
 
     const now = Date.now();
@@ -1078,7 +1083,7 @@ export function createCineDuoApp(options = {}) {
     broadcastLobbyUpdate();
 
     if (item && actorName) {
-      addSystemMessage(room, `${actorName} a lancé « ${item.title} ». Chargement du film pour tout le monde avant démarrage…`);
+      addSystemMessage(room, `${actorName} a lancé « ${item.title} ». Chargement de la première minute pour tout le monde (et du reste en arrière-plan)…`);
     }
   }
 
@@ -2321,10 +2326,17 @@ export function createCineDuoApp(options = {}) {
         ps.autoPauseOnBuffer = Boolean(payload.enabled);
         ps.version += 1;
       } else if (type === 'setPreloadThreshold') {
-        const allowed = new Set([10, 25, 50, 100]);
-        const threshold = Number(payload.threshold);
-        if (!allowed.has(threshold)) return;
-        ps.requiredPreloadPct = threshold;
+        const raw = String(payload.threshold ?? '').trim();
+        if (raw === '1min') {
+          ps.preloadMode = '1min';
+          ps.requiredPreloadPct = 100;
+        } else {
+          const allowed = new Set([10, 25, 50, 100]);
+          const threshold = Number(raw);
+          if (!allowed.has(threshold)) return;
+          ps.preloadMode = String(threshold);
+          ps.requiredPreloadPct = threshold;
+        }
         ps.version += 1;
         io.to(ch).emit('playback:state', {
           playbackState: { ...ps, livePosition: getComputedPosition(room) },
@@ -2361,8 +2373,13 @@ export function createCineDuoApp(options = {}) {
         ? data.percent
         : (totalBytes > 0 ? Math.round((loadedBytes / totalBytes) * 100) : 0);
       const requiredPct = Number(room.playbackState.requiredPreloadPct) || 100;
-      const ready = Boolean(data.ready) || rawPct >= requiredPct;
-      const preloadPct = ready ? Math.max(requiredPct, Math.min(100, Math.round(rawPct || requiredPct))) : Math.max(0, Math.min(99, Math.round(rawPct)));
+      const isOneMin = room.playbackState.preloadMode === '1min';
+      const ready = isOneMin
+        ? Boolean(data.ready)
+        : (Boolean(data.ready) || rawPct >= requiredPct);
+      const preloadPct = ready
+        ? (isOneMin ? 100 : Math.max(requiredPct, Math.min(100, Math.round(rawPct || requiredPct))))
+        : Math.max(0, Math.min(99, Math.round(rawPct)));
       const speedBps = Math.max(0, Number(data.speedBps) || 0);
       const etaSec = (typeof data.etaSec === 'number' && Number.isFinite(data.etaSec) && data.etaSec >= 0)
         ? Math.round(data.etaSec)
