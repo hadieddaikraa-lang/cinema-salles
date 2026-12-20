@@ -309,7 +309,7 @@
     if (atLimit) {
       dom.createRoomHint.textContent = `Limite de ${state.maxRooms} salles atteinte. Supprimez une salle vide pour en ouvrir une autre.`;
     } else {
-      dom.createRoomHint.textContent = `Sans mot de passe. Jusqu'à ${state.maxRooms} salles simultanées, 2 personnes maximum par salle.`;
+      dom.createRoomHint.textContent = `Sans mot de passe. Jusqu'à ${state.maxRooms} salles simultanées, nombre de personnes illimité.`;
     }
 
     // Special room (only shown when enabled on server)
@@ -359,9 +359,14 @@
       nameEl.className = 'room-row-name';
       nameEl.textContent = room.name;
 
+      const isFull = room.maxUsers !== null && room.occupied >= room.maxUsers;
+      const occupancyText = room.maxUsers !== null
+        ? `${room.occupied}/${room.maxUsers}`
+        : `${room.occupied} connecté${room.occupied > 1 ? 's' : ''}`;
+
       const subEl = document.createElement('div');
       subEl.className = 'room-row-sub';
-      const parts = [`Code : ${room.code}`, `${room.occupied}/${room.maxUsers}`];
+      const parts = [`Code : ${room.code}`, occupancyText];
       if (room.activeTitle) parts.push(room.activeTitle);
       subEl.textContent = parts.join(' | ');
 
@@ -374,8 +379,8 @@
       const enterBtn = document.createElement('button');
       enterBtn.type = 'button';
       enterBtn.className = 'btn btn-dark btn-sm';
-      enterBtn.textContent = room.occupied >= room.maxUsers ? 'Complet' : 'Entrer';
-      enterBtn.disabled = room.occupied >= room.maxUsers;
+      enterBtn.textContent = isFull ? 'Complet' : 'Entrer';
+      enterBtn.disabled = isFull;
       enterBtn.addEventListener('click', () => {
         joinRoom(room.code, '');
       });
