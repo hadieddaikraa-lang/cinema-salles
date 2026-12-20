@@ -445,6 +445,8 @@ export function createCineDuoApp(options = {}) {
   const MAX_ROOMS = Number(options.maxRooms ?? process.env.MAX_ROOMS ?? 10);
   const MAX_USERS_PER_ROOM = 2;
 
+  const ENABLE_SPECIAL_ROOM =
+    String(options.enableSpecialRoom ?? process.env.ENABLE_SPECIAL_ROOM ?? 'false').trim().toLowerCase() === 'true';
   const SPECIAL_ROOM_CODE = String(options.specialRoomCode ?? process.env.SPECIAL_ROOM_CODE ?? '69').trim();
   const SPECIAL_ROOM_NAME = String(
     options.specialRoomName ?? process.env.SPECIAL_ROOM_NAME ?? 'Le cinéma de Hadi et Ayat'
@@ -543,7 +545,8 @@ export function createCineDuoApp(options = {}) {
           for (const entry of raw) {
             if (!entry || !entry.code || !entry.name) continue;
             const key = String(entry.code).trim().toLowerCase();
-            if (key === SPECIAL_ROOM_CODE.toLowerCase()) {
+            if (entry.isSpecial || key === SPECIAL_ROOM_CODE.toLowerCase()) {
+              if (!ENABLE_SPECIAL_ROOM) continue;
               rooms.set(
                 key,
                 makeRoomObject({
@@ -579,26 +582,28 @@ export function createCineDuoApp(options = {}) {
       }
     }
 
-    // Always guarantee special room 69 exists
-    const specialKey = SPECIAL_ROOM_CODE.toLowerCase();
-    if (!rooms.has(specialKey)) {
-      rooms.set(
-        specialKey,
-        makeRoomObject({
-          code: SPECIAL_ROOM_CODE,
-          name: SPECIAL_ROOM_NAME,
-          isSpecial: true,
-          hasPassword: true,
-          createdAt: 0,
-        })
-      );
-      saveRooms();
-    } else {
-      const sp = rooms.get(specialKey);
-      sp.code = SPECIAL_ROOM_CODE;
-      sp.name = SPECIAL_ROOM_NAME;
-      sp.isSpecial = true;
-      sp.hasPassword = true;
+    // Only create/keep special room 69 when ENABLE_SPECIAL_ROOM is true
+    if (ENABLE_SPECIAL_ROOM) {
+      const specialKey = SPECIAL_ROOM_CODE.toLowerCase();
+      if (!rooms.has(specialKey)) {
+        rooms.set(
+          specialKey,
+          makeRoomObject({
+            code: SPECIAL_ROOM_CODE,
+            name: SPECIAL_ROOM_NAME,
+            isSpecial: true,
+            hasPassword: true,
+            createdAt: 0,
+          })
+        );
+        saveRooms();
+      } else {
+        const sp = rooms.get(specialKey);
+        sp.code = SPECIAL_ROOM_CODE;
+        sp.name = SPECIAL_ROOM_NAME;
+        sp.isSpecial = true;
+        sp.hasPassword = true;
+      }
     }
   }
 
@@ -999,6 +1004,7 @@ export function createCineDuoApp(options = {}) {
     io.emit('lobby:update', {
       maxRooms: MAX_ROOMS,
       count: rooms.size,
+      specialRoomEnabled: ENABLE_SPECIAL_ROOM,
       rooms: listRoomSummaries(),
     });
   }
@@ -1011,6 +1017,7 @@ export function createCineDuoApp(options = {}) {
     res.json({
       maxRooms: MAX_ROOMS,
       roomCount: summaries.length,
+      specialRoomEnabled: ENABLE_SPECIAL_ROOM,
       rooms: summaries,
     });
   });
@@ -1020,6 +1027,7 @@ export function createCineDuoApp(options = {}) {
     res.json({
       maxRooms: MAX_ROOMS,
       count: summaries.length,
+      specialRoomEnabled: ENABLE_SPECIAL_ROOM,
       rooms: summaries,
     });
   });
@@ -2218,6 +2226,7 @@ export function createCineDuoApp(options = {}) {
     io,
     port: PORT,
     maxRooms: MAX_ROOMS,
+    enableSpecialRoom: ENABLE_SPECIAL_ROOM,
     specialRoomCode: SPECIAL_ROOM_CODE,
     specialRoomName: SPECIAL_ROOM_NAME,
     specialRoomPassword: SPECIAL_ROOM_PASSWORD,
@@ -2233,7 +2242,7 @@ const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve
 
 if (isMain) {
   const instance = createCineDuoApp();
-  const { server, port, maxRooms, specialRoomCode, specialRoomName, specialRoomPassword } = instance;
+  const { server, port, maxRooms, enableSpecialRoom, specialRoomCode, specialRoomName, specialRoomPassword } = instance;
 
   server.listen(port, '0.0.0.0', () => {
     const lanIps = getLanAddresses();
@@ -2245,8 +2254,10 @@ if (isMain) {
     for (const ip of lanIps) {
       console.log(`  iPad / Tel     : http://${ip}:${port}`);
     }
-    console.log(`  Salle speciale : ${specialRoomName}`);
-    console.log(`  Code / MDP     : ${specialRoomCode} / ${specialRoomPassword}`);
+    if (enableSpecialRoom) {
+      console.log(`  Salle speciale : ${specialRoomName}`);
+      console.log(`  Code / MDP     : ${specialRoomCode} / ${specialRoomPassword}`);
+    }
     console.log(`  Limite         : ${maxRooms} salles max (2 pers. par salle)`);
     console.log('--------------------------------------------------------');
     console.log('');
