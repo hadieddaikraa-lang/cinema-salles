@@ -154,8 +154,7 @@
             id="videoPlayer"
             playsinline
             webkit-playsinline
-            preload="metadata"
-            crossorigin="use-credentials"
+            preload="auto"
           ></video>
 
           <!-- Zones double-tap tactile -->
@@ -171,6 +170,18 @@
             <p class="empty-title">Aucune vidéo chargée</p>
             <p class="empty-sub">Ajoutez un fichier MP4, un lien Google Drive ou un dossier Drive contenant plusieurs MP4.</p>
             <button id="emptyAddBtn" type="button" class="btn btn-dark">Choisir ou envoyer un MP4</button>
+          </div>
+
+          <!-- Prechargement premiere minute (tous prets) -->
+          <div id="preloadOverlay" class="preload-overlay hidden">
+            <div class="preload-box">
+              <p class="preload-title">Préchargement de la première minute…</p>
+              <p class="preload-sub">La lecture démarre automatiquement dès que tout le monde est prêt. Le reste du film charge ensuite pendant la lecture.</p>
+              <div id="preloadUsersList" class="preload-users-list"></div>
+              <div class="preload-actions">
+                <button id="forceStartBtn" type="button" class="btn btn-outline btn-sm">Lancer maintenant</button>
+              </div>
+            </div>
           </div>
 
           <!-- Deblocage lecture autoplay iOS/Safari -->
@@ -233,6 +244,19 @@
                 <button id="fullscreenBtn" type="button" class="ctrl-btn" aria-label="Plein écran">Plein écran</button>
               </div>
             </div>
+          </div>
+        </div>
+
+        <!-- Barre d'info film toujours visible pour tout le monde -->
+        <div id="movieInfoBar" class="movie-info-bar">
+          <div class="movie-info-main">
+            <span id="stageMovieSource" class="source-tag mono hidden">MP4</span>
+            <strong id="stageMovieTitle" class="stage-movie-title">Aucune vidéo chargée</strong>
+            <span id="stageMovieStatus" class="stage-movie-status mono"></span>
+          </div>
+          <div class="movie-info-actions">
+            <select id="quickPlaylistSelect" class="quick-playlist-select hidden" aria-label="Changer de vidéo"></select>
+            <button id="openMediaBarBtn" type="button" class="btn btn-outline btn-xs">Vidéos</button>
           </div>
         </div>
       </section>

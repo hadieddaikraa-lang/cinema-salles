@@ -33,6 +33,7 @@
     playback: {
       mediaId: null,
       isPlaying: false,
+      waitingForAllReady: false,
       position: 0,
       updatedAt: Date.now(),
       playbackRate: 1,
@@ -45,6 +46,13 @@
     applyRemoteTimer: null,
     isScrubbing: false,
     pendingSeekPosition: null,
+    pendingLiveSync: false,
+    preloadTimer: null,
+    preloadMediaId: null,
+    preloadLastBuf: -1,
+    preloadLastChangeAt: 0,
+    preloadSentKey: '',
+    preloadReadySent: false,
     chatOpen: window.innerWidth >= 1024,
     unreadCount: 0,
     subtitlesEnabled: false,
@@ -110,10 +118,18 @@
     tapZoneRight: $('tapZoneRight'),
     emptyState: $('emptyState'),
     emptyAddBtn: $('emptyAddBtn'),
+    preloadOverlay: $('preloadOverlay'),
+    preloadUsersList: $('preloadUsersList'),
+    forceStartBtn: $('forceStartBtn'),
     unlockOverlay: $('unlockOverlay'),
     unlockText: $('unlockText'),
     bufferingOverlay: $('bufferingOverlay'),
     syncToast: $('syncToast'),
+    stageMovieSource: $('stageMovieSource'),
+    stageMovieTitle: $('stageMovieTitle'),
+    stageMovieStatus: $('stageMovieStatus'),
+    quickPlaylistSelect: $('quickPlaylistSelect'),
+    openMediaBarBtn: $('openMediaBarBtn'),
     bufferedBar: $('bufferedBar'),
     playedBar: $('playedBar'),
     seekSlider: $('seekSlider'),
@@ -366,12 +382,22 @@
 
       const subEl = document.createElement('div');
       subEl.className = 'room-row-sub';
-      const parts = [`Code : ${room.code}`, occupancyText];
-      if (room.activeTitle) parts.push(room.activeTitle);
-      subEl.textContent = parts.join(' | ');
+      subEl.textContent = `Code : ${room.code} | ${occupancyText}`;
 
       info.appendChild(nameEl);
       info.appendChild(subEl);
+
+      if (room.activeTitle) {
+        const movieEl = document.createElement('div');
+        movieEl.className = 'room-now-playing';
+        const statusTxt = room.waitingForAllReady
+          ? 'Préchargement…'
+          : room.isPlaying
+            ? `En lecture ${formatTime(room.currentPosition || 0)}`
+            : `En pause ${formatTime(room.currentPosition || 0)}`;
+        movieEl.textContent = `Film : ${room.activeTitle} — ${statusTxt}`;
+        info.appendChild(movieEl);
+      }
 
       const actions = document.createElement('div');
       actions.className = 'room-row-actions';
@@ -523,6 +549,9 @@
     state.currentRoom = null;
     state.activeMedia = null;
     state.selectedFolderId = null;
+    state.pendingLiveSync = false;
+    stopPreloadMonitor();
+    dom.preloadOverlay.classList.add('hidden');
     dom.video.pause();
     dom.video.removeAttribute('src');
     dom.video.load();
@@ -612,12 +641,25 @@
       renderDriveFolders();
       updateBufferSyncButton();
 
-      loadMediaSource(data.activeMedia || null, false);
-      if (data.activeMedia) {
-        setTimeout(() => {
-          applyRemoteState(state.playback, data.serverNow, { forceSeek: true, silent: true });
-        }, 250);
+      const active = data.activeMedia || null;
+      loadMediaSource(active, false);
+      if (active) {
+        if (state.playback.waitingForAllReady) {
+          startPreloadMonitor(active.id);
+        } else {
+          state.pendingLiveSync = true;
+          const livePos = typeof state.playback.livePosition === 'number'
+            ? state.playback.livePosition
+            : getExpectedPosition(state.playback);
+          setTimeout(() => {
+            applyRemoteState(state.playback, data.serverNow, { forceSeek: true, silent: true });
+          }, 200);
+          if (livePos > 1) {
+            showSyncToast(`Synchronisé avec la salle à ${formatTime(livePos)}`, 3200);
+          }
+        }
       }
+      updateMovieInfoBar();
 
       pingClockOffset();
     });
@@ -625,6 +667,9 @@
     socket.on('room:users', (data) => {
       state.users = data.users || [];
       renderPresence();
+      if (state.playback.waitingForAllReady) {
+        renderPreloadUsers();
+      }
     });
 
     socket.on('library:update', (data) => {
@@ -650,22 +695,42 @@
       }
 
       loadMediaSource(data.activeMedia || null, true);
-      if (data.activeMedia && data.actor) {
-        showSyncToast(`${data.actor} a lancé : ${data.activeMedia.title}`);
+      if (data.activeMedia) {
+        startPreloadMonitor(data.activeMedia.id);
+        if (data.actor) {
+          showSyncToast(`${data.actor} a lancé : ${data.activeMedia.title} (préchargement 1 min…)`, 3400);
+        }
+      } else {
+        stopPreloadMonitor();
+        dom.preloadOverlay.classList.add('hidden');
       }
+      updateMovieInfoBar();
     });
 
     socket.on('playback:state', (data) => {
       if (!data || !data.playbackState) return;
       state.playback = data.playbackState;
       updateBufferSyncButton();
+      updateMovieInfoBar();
 
       const actor = data.actor || 'Partenaire';
       const actionType = data.actionType;
 
+      if (actionType === 'allReadyStart') {
+        stopPreloadMonitor();
+        dom.preloadOverlay.classList.add('hidden');
+        showSyncToast('Tout le monde est prêt — lecture lancée !', 3000);
+      } else if (state.playback.waitingForAllReady && state.activeMedia) {
+        startPreloadMonitor(state.activeMedia.id);
+        return;
+      } else {
+        stopPreloadMonitor();
+        dom.preloadOverlay.classList.add('hidden');
+      }
+
       if (actionType === 'bufferingPause') {
         showSyncToast(`Pause auto : ${actor} charge la vidéo`, 3200);
-      } else if (actor !== state.userName) {
+      } else if (actor !== state.userName && actor !== 'Salle') {
         if (actionType === 'play') showSyncToast(`${actor} a repris la lecture`);
         else if (actionType === 'pause') showSyncToast(`${actor} a mis en pause`);
         else if (actionType === 'seek') showSyncToast(`${actor} : ${formatTime(data.playbackState.position)}`);
@@ -678,7 +743,7 @@
       }
 
       applyRemoteState(data.playbackState, data.serverNow, {
-        forceSeek: actionType === 'seek' || actionType === 'mediaChanged',
+        forceSeek: actionType === 'seek' || actionType === 'mediaChanged' || actionType === 'allReadyStart',
       });
     });
 
@@ -721,6 +786,208 @@
       updateSyncIndicator(false);
     }
   }, 2000);
+
+  setInterval(() => {
+    if (!dom.unlockOverlay.classList.contains('hidden') && state.activeMedia && state.playback.isPlaying) {
+      const livePos = getExpectedPosition(state.playback);
+      dom.unlockText.textContent = `Film en cours à ${formatTime(livePos)} — Appuyer pour rejoindre les autres`;
+    }
+    updateMovieInfoBar();
+  }, 1000);
+
+  // -------------------------------------------------------------------------
+  // First-Minute Preload & Everyone-Ready Engine
+  // -------------------------------------------------------------------------
+  function getBufferedAheadSec(video) {
+    const t = video.currentTime || 0;
+    const buf = video.buffered;
+    if (!buf || buf.length === 0) return 0;
+    for (let i = 0; i < buf.length; i += 1) {
+      if (buf.start(i) <= t + 0.5 && buf.end(i) >= t) {
+        return Math.max(0, buf.end(i) - t);
+      }
+    }
+    if (t < 1 && buf.start(0) < 2) {
+      return Math.max(0, buf.end(0) - buf.start(0));
+    }
+    return 0;
+  }
+
+  function renderPreloadUsers() {
+    if (!dom.preloadUsersList) return;
+    dom.preloadUsersList.innerHTML = '';
+    const activeId = state.activeMedia?.id || state.playback?.mediaId;
+    const connected = state.users.filter((u) => u.connected);
+
+    for (const u of connected) {
+      const sameMedia = u.readyMediaId === activeId;
+      const target = sameMedia ? Math.max(1, Number(u.targetSec) || 60) : 60;
+      const buf = sameMedia ? Math.min(target, Math.max(0, Number(u.bufferedSec) || 0)) : 0;
+      const ready = Boolean(sameMedia && u.isReady);
+      const pct = ready ? 100 : Math.min(100, Math.round((buf / target) * 100));
+
+      const row = document.createElement('div');
+      row.className = 'preload-user-row';
+
+      const meta = document.createElement('div');
+      meta.className = 'preload-user-meta';
+
+      const nameEl = document.createElement('span');
+      nameEl.textContent = u.name;
+
+      const statusEl = document.createElement('span');
+      statusEl.className = 'preload-user-status mono' + (ready ? ' ready' : '');
+      statusEl.textContent = ready ? 'Prêt' : `${buf}s / ${target}s (${pct}%)`;
+
+      meta.appendChild(nameEl);
+      meta.appendChild(statusEl);
+
+      const bar = document.createElement('div');
+      bar.className = 'preload-bar';
+
+      const fill = document.createElement('div');
+      fill.className = 'preload-fill' + (ready ? ' ready' : '');
+      fill.style.width = `${pct}%`;
+
+      bar.appendChild(fill);
+      row.appendChild(meta);
+      row.appendChild(bar);
+      dom.preloadUsersList.appendChild(row);
+    }
+  }
+
+  function stopPreloadMonitor() {
+    if (state.preloadTimer) {
+      clearInterval(state.preloadTimer);
+      state.preloadTimer = null;
+    }
+    state.preloadMediaId = null;
+    state.preloadSentKey = '';
+    state.preloadReadySent = false;
+  }
+
+  function startPreloadMonitor(mediaId) {
+    if (!mediaId) return;
+    if (state.preloadTimer && state.preloadMediaId === mediaId) {
+      dom.preloadOverlay.classList.remove('hidden');
+      renderPreloadUsers();
+      return;
+    }
+
+    stopPreloadMonitor();
+    state.preloadMediaId = mediaId;
+    state.preloadLastBuf = -1;
+    state.preloadLastChangeAt = Date.now();
+    state.preloadSentKey = '';
+    state.preloadReadySent = false;
+
+    setRemoteGuard(500);
+    dom.video.pause();
+    dom.unlockOverlay.classList.add('hidden');
+    dom.preloadOverlay.classList.remove('hidden');
+    renderPreloadUsers();
+
+    const tick = () => {
+      if (!state.activeMedia || state.activeMedia.id !== mediaId || !state.playback.waitingForAllReady) {
+        stopPreloadMonitor();
+        dom.preloadOverlay.classList.add('hidden');
+        return;
+      }
+
+      const dur = Number.isFinite(dom.video.duration) && dom.video.duration > 0 ? dom.video.duration : 0;
+      const targetSec = dur > 0 ? Math.min(60, Math.max(2, Math.floor(dur * 0.9))) : 60;
+      const rawBuf = getBufferedAheadSec(dom.video);
+      const bufferedSec = Math.min(targetSec, Math.round(rawBuf));
+
+      if (rawBuf > state.preloadLastBuf + 0.25) {
+        state.preloadLastBuf = rawBuf;
+        state.preloadLastChangeAt = Date.now();
+      }
+
+      const stalledLongEnough = dom.video.readyState >= 3 && (Date.now() - state.preloadLastChangeAt > 3500);
+      const ready = Boolean(
+        state.preloadReadySent ||
+        (rawBuf >= targetSec - 0.5 && dom.video.readyState >= 2) ||
+        (dom.video.readyState === 4 && rawBuf >= Math.min(15, targetSec)) ||
+        stalledLongEnough
+      );
+
+      const sentKey = `${mediaId}:${bufferedSec}:${targetSec}:${ready ? 1 : 0}`;
+      if (sentKey !== state.preloadSentKey && state.socket && state.socket.connected) {
+        state.preloadSentKey = sentKey;
+        if (ready) state.preloadReadySent = true;
+        state.socket.emit('player:preload', {
+          mediaId,
+          bufferedSec: ready ? targetSec : bufferedSec,
+          targetSec,
+          ready,
+        });
+      }
+      renderPreloadUsers();
+    };
+
+    tick();
+    state.preloadTimer = setInterval(tick, 400);
+  }
+
+  function updateMovieInfoBar() {
+    if (!dom.stageMovieTitle) return;
+    const media = state.activeMedia;
+    if (!media) {
+      dom.stageMovieTitle.textContent = 'Aucune vidéo chargée';
+      dom.stageMovieSource.classList.add('hidden');
+      dom.stageMovieStatus.textContent = '';
+      dom.quickPlaylistSelect.classList.add('hidden');
+      return;
+    }
+
+    dom.stageMovieTitle.textContent = media.title;
+    dom.stageMovieSource.textContent = media.type === 'drive' ? 'DRIVE' : media.type === 'local' ? 'MP4' : 'URL';
+    dom.stageMovieSource.classList.remove('hidden');
+
+    if (state.playback.waitingForAllReady) {
+      dom.stageMovieStatus.textContent = 'Préchargement première minute…';
+    } else {
+      const pos = dom.video.readyState >= 1 ? (dom.video.currentTime || 0) : getExpectedPosition(state.playback);
+      dom.stageMovieStatus.textContent = state.playback.isPlaying
+        ? `En lecture · ${formatTime(pos)}`
+        : `En pause · ${formatTime(pos)}`;
+    }
+
+    if (state.library.length > 1) {
+      dom.quickPlaylistSelect.classList.remove('hidden');
+      const currentValue = media.id;
+      const existingOpts = Array.from(dom.quickPlaylistSelect.options).map((o) => `${o.value}:${o.textContent}`).join('|');
+      const nextOpts = state.library.map((m) => `${m.id}:${m.title}`).join('|');
+      if (existingOpts !== nextOpts) {
+        dom.quickPlaylistSelect.innerHTML = '';
+        for (const m of state.library) {
+          const opt = document.createElement('option');
+          opt.value = m.id;
+          opt.textContent = m.title;
+          dom.quickPlaylistSelect.appendChild(opt);
+        }
+      }
+      dom.quickPlaylistSelect.value = currentValue;
+    } else {
+      dom.quickPlaylistSelect.classList.add('hidden');
+    }
+  }
+
+  dom.forceStartBtn.addEventListener('click', () => {
+    emitPlaybackAction('forceStart', { position: 0 });
+  });
+
+  dom.openMediaBarBtn.addEventListener('click', () => openMediaModal());
+
+  dom.quickPlaylistSelect.addEventListener('change', async () => {
+    const id = dom.quickPlaylistSelect.value;
+    if (!id || (state.activeMedia && state.activeMedia.id === id)) return;
+    await fetch(`/api/media/${encodeURIComponent(id)}/select`, {
+      method: 'POST',
+      headers: authHeaders(),
+    });
+  });
 
   // -------------------------------------------------------------------------
   // Video Playback & Sync Controls
@@ -791,6 +1058,7 @@
     attachSubtitleTrack(media, false);
     renderLibrary();
     updatePlayPauseUi();
+    updateMovieInfoBar();
   }
 
   function applyRemoteState(playback, serverNow, { forceSeek = false, silent = false } = {}) {
@@ -905,7 +1173,10 @@
   }
 
   dom.video.addEventListener('loadedmetadata', () => {
-    if (state.pendingSeekPosition !== null) {
+    if (state.pendingLiveSync && state.activeMedia && !state.playback.waitingForAllReady) {
+      state.pendingLiveSync = false;
+      applyRemoteState(state.playback, Date.now() + state.clockOffset, { forceSeek: true, silent: true });
+    } else if (state.pendingSeekPosition !== null) {
       setRemoteGuard(500);
       try {
         dom.video.currentTime = Math.min(
@@ -972,7 +1243,13 @@
     }
   });
 
-  dom.video.addEventListener('canplay', () => dom.bufferingOverlay.classList.add('hidden'));
+  dom.video.addEventListener('canplay', () => {
+    dom.bufferingOverlay.classList.add('hidden');
+    if (state.pendingLiveSync && state.activeMedia && !state.playback.waitingForAllReady) {
+      state.pendingLiveSync = false;
+      applyRemoteState(state.playback, Date.now() + state.clockOffset, { forceSeek: true, silent: true });
+    }
+  });
 
   dom.video.addEventListener('error', () => {
     dom.bufferingOverlay.classList.add('hidden');
