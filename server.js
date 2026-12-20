@@ -460,6 +460,7 @@ export function createCineDuoApp(options = {}) {
   );
   const MAX_UPLOAD_GB = Number(options.maxUploadGb ?? process.env.MAX_UPLOAD_GB ?? 20);
   const MAX_UPLOAD_BYTES = Math.max(1, MAX_UPLOAD_GB) * 1024 * 1024 * 1024;
+  const STREAM_CHUNK_BYTES = Number(options.streamChunkBytes ?? process.env.STREAM_CHUNK_BYTES ?? 4 * 1024 * 1024);
   const UPLOAD_DIR = path.resolve(options.uploadDir ?? process.env.UPLOAD_DIR ?? path.join(__dirname, 'uploads'));
   const SUBTITLES_DIR = path.join(UPLOAD_DIR, 'subtitles');
   const ROOMS_FILE = path.join(UPLOAD_DIR, 'rooms.json');
@@ -478,6 +479,7 @@ export function createCineDuoApp(options = {}) {
     return {
       mediaId,
       isPlaying: false,
+      waitingForAllReady: false,
       position: 0,
       updatedAt: Date.now(),
       playbackRate: 1,
@@ -675,6 +677,10 @@ export function createCineDuoApp(options = {}) {
       maxUsers: room.isSpecial ? MAX_USERS_SPECIAL_ROOM : null,
       hasMedia: Boolean(active),
       activeTitle: active ? active.title : null,
+      activeType: active ? active.type : null,
+      isPlaying: Boolean(active && room.playbackState.isPlaying),
+      waitingForAllReady: Boolean(active && room.playbackState.waitingForAllReady),
+      currentPosition: active ? Math.floor(getComputedPosition(room)) : 0,
       mediaCount: room.library.length,
     };
   }
@@ -712,7 +718,20 @@ export function createCineDuoApp(options = {}) {
       connected: u.connected,
       buffering: u.buffering,
       latencyMs: u.latencyMs,
+      readyMediaId: u.readyMediaId || null,
+      bufferedSec: Number(u.bufferedSec) || 0,
+      targetSec: Number(u.targetSec) || 60,
+      isReady: Boolean(u.isReady),
     }));
+  }
+
+  function capOpenEndedRange(rangeHeader) {
+    if (!rangeHeader) return rangeHeader;
+    const match = String(rangeHeader).match(/^bytes=(\d+)-$/);
+    if (!match) return rangeHeader;
+    const start = Number(match[1]);
+    if (!Number.isFinite(start) || start < 0) return rangeHeader;
+    return `bytes=${start}-${start + STREAM_CHUNK_BYTES - 1}`;
   }
 
   function pickUserColor(room, clientId) {
@@ -974,10 +993,45 @@ export function createCineDuoApp(options = {}) {
     });
   }
 
+  function checkAllReadyAndStart(room) {
+    const ps = room.playbackState;
+    if (!ps.waitingForAllReady || !ps.mediaId) return;
+    const connectedUsers = Array.from(room.users.values()).filter((u) => u.connected);
+    if (connectedUsers.length === 0) return;
+
+    const allReady = connectedUsers.every((u) => u.isReady && u.readyMediaId === ps.mediaId);
+    if (!allReady) return;
+
+    const now = Date.now();
+    ps.waitingForAllReady = false;
+    ps.isPlaying = true;
+    ps.position = 0;
+    ps.updatedAt = now;
+    ps.updatedBy = 'Salle';
+    ps.version += 1;
+
+    io.to(roomChannel(room)).emit('playback:state', {
+      playbackState: { ...ps, livePosition: 0 },
+      serverNow: now,
+      actor: 'Salle',
+      actionType: 'allReadyStart',
+    });
+    broadcastLobbyUpdate();
+    addSystemMessage(room, 'Tout le monde est prêt — démarrage de la lecture.');
+  }
+
   function selectMediaInternal(room, mediaId, actorName) {
     const item = room.library.find((m) => m.id === mediaId) || null;
+    for (const u of room.users.values()) {
+      u.readyMediaId = null;
+      u.bufferedSec = 0;
+      u.targetSec = 60;
+      u.isReady = false;
+    }
+
     room.playbackState.mediaId = item ? item.id : null;
     room.playbackState.isPlaying = false;
+    room.playbackState.waitingForAllReady = Boolean(item);
     room.playbackState.position = 0;
     room.playbackState.updatedAt = Date.now();
     room.playbackState.playbackRate = 1;
@@ -987,16 +1041,18 @@ export function createCineDuoApp(options = {}) {
 
     const clientItem = item ? getClientLibraryItem(item) : null;
     const ch = roomChannel(room);
+    io.to(ch).emit('room:users', { users: serializeUsers(room) });
     io.to(ch).emit('media:changed', { activeMedia: clientItem, actor: actorName || null });
     io.to(ch).emit('playback:state', {
-      playbackState: { ...room.playbackState },
+      playbackState: { ...room.playbackState, livePosition: 0 },
       serverNow: Date.now(),
       actor: actorName || null,
       actionType: 'mediaChanged',
     });
+    broadcastLobbyUpdate();
 
     if (item && actorName) {
-      addSystemMessage(room, `${actorName} a lancé « ${item.title} ».`);
+      addSystemMessage(room, `${actorName} a lancé « ${item.title} ». Préchargement de la première minute pour tout le monde…`);
     }
   }
 
@@ -1785,7 +1841,7 @@ export function createCineDuoApp(options = {}) {
     });
 
     try {
-      const upstream = await openDriveStream(driveId, req.headers.range, ac.signal);
+      const upstream = await openDriveStream(driveId, capOpenEndedRange(req.headers.range), ac.signal);
       if (!upstream.ok && upstream.status !== 206) {
         try {
           await upstream.body?.cancel();
@@ -1892,7 +1948,7 @@ export function createCineDuoApp(options = {}) {
 
     try {
       const headers = { 'User-Agent': FETCH_USER_AGENT };
-      if (req.headers.range) headers['Range'] = req.headers.range;
+      if (req.headers.range) headers['Range'] = capOpenEndedRange(req.headers.range);
       const upstream = await fetch(item.url, { method: 'GET', headers, redirect: 'follow', signal: ac.signal });
       if (!upstream.ok && upstream.status !== 206) {
         try {
@@ -1964,7 +2020,11 @@ export function createCineDuoApp(options = {}) {
         end = total - 1;
       } else {
         if (start === null) start = 0;
-        if (end === null || end >= total) end = total - 1;
+        if (end === null) {
+          end = Math.min(start + STREAM_CHUNK_BYTES - 1, total - 1);
+        } else if (end >= total) {
+          end = total - 1;
+        }
       }
 
       if (Number.isNaN(start) || Number.isNaN(end) || start < 0 || start >= total || end < start) {
@@ -2055,6 +2115,10 @@ export function createCineDuoApp(options = {}) {
         disconnectTimer: null,
         buffering: false,
         latencyMs: 0,
+        readyMediaId: null,
+        bufferedSec: 0,
+        targetSec: 60,
+        isReady: false,
       });
     }
 
@@ -2062,7 +2126,7 @@ export function createCineDuoApp(options = {}) {
     socket.emit('room:init', {
       room: serializeRoomSummary(room),
       users: serializeUsers(room),
-      playbackState: { ...room.playbackState },
+      playbackState: { ...room.playbackState, livePosition: getComputedPosition(room) },
       library: getClientLibrary(room),
       driveFolders: room.driveFolders,
       activeMedia: activeMedia ? getClientLibraryItem(activeMedia) : null,
@@ -2100,7 +2164,8 @@ export function createCineDuoApp(options = {}) {
       const actor = user?.name || name;
       const ps = room.playbackState;
 
-      if (type === 'play') {
+      if (type === 'play' || type === 'forceStart') {
+        ps.waitingForAllReady = false;
         ps.isPlaying = true;
         ps.position = typeof payload.position === 'number' && Number.isFinite(payload.position)
           ? Math.max(0, payload.position)
@@ -2139,11 +2204,31 @@ export function createCineDuoApp(options = {}) {
       }
 
       io.to(ch).emit('playback:state', {
-        playbackState: { ...ps },
+        playbackState: { ...ps, livePosition: getComputedPosition(room) },
         serverNow: now,
         actor,
-        actionType: type,
+        actionType: type === 'forceStart' ? 'play' : type,
       });
+      if (type === 'play' || type === 'pause' || type === 'seek' || type === 'forceStart') {
+        broadcastLobbyUpdate();
+      }
+    });
+
+    socket.on('player:preload', (data) => {
+      const user = room.users.get(clientId);
+      if (!user || !data || typeof data !== 'object') return;
+      const mediaId = String(data.mediaId || '');
+      if (!mediaId || mediaId !== room.playbackState.mediaId) return;
+
+      const targetSec = Math.max(1, Math.min(600, Math.round(Number(data.targetSec) || 60)));
+      const bufferedSec = Math.max(0, Math.min(targetSec, Math.round(Number(data.bufferedSec) || 0)));
+      user.readyMediaId = mediaId;
+      user.targetSec = targetSec;
+      user.bufferedSec = bufferedSec;
+      user.isReady = Boolean(data.ready);
+
+      io.to(ch).emit('room:users', { users: serializeUsers(room) });
+      checkAllReadyAndStart(room);
     });
 
     socket.on('player:buffering', (data) => {
@@ -2193,6 +2278,7 @@ export function createCineDuoApp(options = {}) {
       user.connected = false;
       user.buffering = false;
       io.to(ch).emit('room:users', { users: serializeUsers(room) });
+      checkAllReadyAndStart(room);
 
       if (user.disconnectTimer) clearTimeout(user.disconnectTimer);
       user.disconnectTimer = setTimeout(() => {
